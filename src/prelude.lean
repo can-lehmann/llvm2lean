@@ -138,6 +138,17 @@ theorem Mem.load_store (mem : Mem) (ptr : Ptr) (value : BitVec w) (w' : Nat)
     (mem.store ptr value).load ptr w = value := by
   simpa using Mem.load_store mem ptr value w halloc (Nat.le_refl _) hsize
 
+theorem Mem.load_store_index_ne (mem : Mem) (base : Ptr) (n i j : BitVec 64) (value : BitVec w) (w' : Nat)
+    (hw : (w + 7) / 8 ≤ n.toNat) (hw' : (w' + 7) / 8 ≤ n.toNat) (hij : i ≠ j)
+    (hi : n.toNat * (i.toNat + 1) ≤ 2 ^ 64) (hj : n.toNat * (j.toNat + 1) ≤ 2 ^ 64) :
+    (mem.store (base.1, base.2 + n * j) value).load (base.1, base.2 + n * i) w' = mem.load (base.1, base.2 + n * i) w' := by
+  apply Mem.load_store_of_disjoint
+  intro k hk _
+  have hsep : i.toNat + 1 ≤ j.toNat ∨ j.toNat + 1 ≤ i.toNat := by bv_omega
+  replace hsep := hsep.imp (Nat.mul_le_mul_left n.toNat) (Nat.mul_le_mul_left n.toNat)
+  simp only [Nat.mul_add, Nat.mul_one] at hsep hi hj
+  bv_omega
+
 def LLVM.ctpop (x : BitVec w) : BitVec w :=
   BitVec.ofNat w ((List.range w).countP (fun i => x.getLsbD i))
 
