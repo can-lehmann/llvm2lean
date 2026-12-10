@@ -55,66 +55,24 @@ static llvm::cl::opt<std::string> output_filename(
   llvm::cl::cat(llvm2lean_category)
 );
 
-static const char* lean_prelude = R"(abbrev Ptr := Nat × BitVec 64
+static const char lean_prelude[] = {
+#embed "prelude.lean" suffix(, 0)
+};
 
-def Ptr.null : Ptr := (0, 0)
+class UnsupportedError: public std::exception {
+private:
+  std::string _message;
+public:
+  template <class T>
+  UnsupportedError(const char* kind, T& object): _message(std::string("Unsupported ") + kind + ": ") {
+    llvm::raw_string_ostream stream(_message);
+    object.print(stream);
+  }
 
-structure Mem where
-  regions : Nat → Unit ⊕ (BitVec 64 → BitVec 8 ⊕ Ptr)
-  next : Nat
-  addrs : Nat → BitVec 64
-
-instance : Inhabited Mem := ⟨⟨fun _ => Sum.inl (), 1, fun id => BitVec.ofNat 64 (id * 2 ^ 32)⟩⟩
-
-def Mem.addr (mem : Mem) (ptr : Ptr) : BitVec 64 :=
-  mem.addrs ptr.1 + ptr.2
-
-def Mem.cell (mem : Mem) (ptr : Ptr) : BitVec 8 ⊕ Ptr :=
-  (mem.regions ptr.1).elim (fun _ => Sum.inl 0) (fun region => region ptr.2)
-
-def Mem.write (mem : Mem) (ptr : Ptr) (size : Nat) (cell : Nat → BitVec 8 ⊕ Ptr) : Mem :=
-  { mem with regions := fun id =>
-    if id = ptr.1 then
-      (mem.regions id).map (fun u => u) (fun region offset => if (offset - ptr.2).toNat < size then cell (offset - ptr.2).toNat else region offset)
-    else
-      mem.regions id }
-
-def Mem.load (mem : Mem) (ptr : Ptr) (w : Nat) : BitVec w :=
-  BitVec.ofNat w ((List.range ((w + 7) / 8)).foldr (fun i acc => ((mem.cell (ptr.1, ptr.2 + BitVec.ofNat 64 i)).elim id (fun _ => 0)).toNat + acc * 256) 0)
-
-def Mem.store {w : Nat} (mem : Mem) (ptr : Ptr) (value : BitVec w) : Mem :=
-  mem.write ptr ((w + 7) / 8) (fun i => Sum.inl (BitVec.setWidth 8 (value >>> (8 * i))))
-
-def Mem.loadPtr (mem : Mem) (ptr : Ptr) : Ptr :=
-  (mem.cell ptr).elim (fun _ => Ptr.null) id
-
-def Mem.storePtr (mem : Mem) (ptr : Ptr) (value : Ptr) : Mem :=
-  mem.write ptr 8 (fun _ => Sum.inr value)
-
-def Mem.malloc (mem : Mem) (_size : BitVec 64) : Mem × Ptr :=
-  ({ mem with regions := fun id => if id = mem.next then Sum.inr (fun _ => Sum.inl 0) else mem.regions id, next := mem.next + 1 }, (mem.next, 0))
-
-def Mem.free (mem : Mem) (ptr : Ptr) : Mem :=
-  { mem with regions := fun id => if id = ptr.1 then Sum.inl () else mem.regions id }
-
-def Mem.memmove (mem : Mem) (dst src : Ptr) (size : BitVec w) : Mem :=
-  mem.write dst size.toNat (fun i => mem.cell (src.1, src.2 + BitVec.ofNat 64 i))
-
-def Mem.memcpy (mem : Mem) (dst src : Ptr) (size : BitVec w) : Mem :=
-  mem.memmove dst src size
-
-def Mem.memset (mem : Mem) (dst : Ptr) (value : BitVec 8) (size : BitVec w) : Mem :=
-  mem.write dst size.toNat (fun _ => Sum.inl value)
-
-def LLVM.ctpop (x : BitVec w) : BitVec w :=
-  BitVec.ofNat w ((List.range w).countP (fun i => x.getLsbD i))
-
-def LLVM.umin (x y : BitVec w) : BitVec w := if x.ult y then x else y
-def LLVM.umax (x y : BitVec w) : BitVec w := if x.ult y then y else x
-def LLVM.smin (x y : BitVec w) : BitVec w := if x.slt y then x else y
-def LLVM.smax (x y : BitVec w) : BitVec w := if x.slt y then y else x
-
-)";
+  const char* what() const noexcept override {
+    return _message.c_str();
+  }
+};
 
 class LeanLowering {
 private:
@@ -176,6 +134,21 @@ private:
     }
   }
 
+  static std::string lean_name(llvm::Function& function) {
+    return "«" + function.getName().str() + "»";
+  }
+
+  void lower_path(std::ostream& stream, llvm::ArrayRef<unsigned> indices, const char* separator) {
+    for (unsigned index : indices) {
+      for (unsigned it = 0; it < index; it++) {
+        stream << separator << "2";
+        separator = ".";
+      }
+      stream << separator << "1";
+      separator = ".";
+    }
+  }
+
   void lower_type(std::ostream& stream, llvm::Type* type) {
     if (type->isIntegerTy(1)) {
       stream << "Bool";
@@ -185,8 +158,15 @@ private:
       stream << "Ptr";
     } else if (type->isVoidTy()) {
       stream << "Unit";
+    } else if (llvm::StructType* struct_type = llvm::dyn_cast<llvm::StructType>(type)) {
+      stream << "(";
+      for (llvm::Type* element : struct_type->elements()) {
+        lower_type(stream, element);
+        stream << " × ";
+      }
+      stream << "Unit)";
     } else {
-      assert(false && "Unsupported type");
+      throw UnsupportedError("type", *type);
     }
   }
 
@@ -226,12 +206,23 @@ private:
       stream << ")";
     } else if (llvm::isa<llvm::ConstantPointerNull>(value)) {
       stream << "Ptr.null";
+    } else if (llvm::isa<llvm::UndefValue>(value) || llvm::isa<llvm::ConstantAggregateZero>(value)) {
+      stream << "(default : ";
+      lower_type(stream, value->getType());
+      stream << ")";
+    } else if (llvm::ConstantStruct* constant_struct = llvm::dyn_cast<llvm::ConstantStruct>(value)) {
+      stream << "(";
+      for (llvm::Value* element : constant_struct->operands()) {
+        lower_value(stream, element);
+        stream << ", ";
+      }
+      stream << "())";
     } else if (llvm::GEPOperator* gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
       lower_gep(stream, gep);
     } else if (llvm::ConstantExpr* expr = llvm::dyn_cast<llvm::ConstantExpr>(value); expr && expr->isCast()) {
       lower_cast(stream, expr->getOpcode(), expr->getOperand(0), expr->getType());
     } else {
-      assert(false && "Unsupported value");
+      throw UnsupportedError("value", *value);
     }
   }
 
@@ -353,6 +344,8 @@ private:
       integer_intrinsic(umax, "LLVM.umax", 2)
       integer_intrinsic(smin, "LLVM.smin", 2)
       integer_intrinsic(smax, "LLVM.smax", 2)
+      integer_intrinsic(uadd_with_overflow, "LLVM.uaddWithOverflow", 2)
+      integer_intrinsic(umul_with_overflow, "LLVM.umulWithOverflow", 2)
 
       #undef integer_intrinsic
 
@@ -440,7 +433,7 @@ private:
         shift_binop(LShr, "BitVec.ushiftRight")
         shift_binop(AShr, "BitVec.sshiftRight")
         default:
-          assert(false && "Unsupported binary operator");
+          throw UnsupportedError("binary operator", *binop);
       }
 
       #undef simple_binop
@@ -476,7 +469,7 @@ private:
         simple_icmp(ICMP_SGT, "BitVec.slt", true, lower_value_as_bitvec)
         simple_icmp(ICMP_SGE, "BitVec.sle", true, lower_value_as_bitvec)
         default:
-          assert(false && "Unsupported icmp predicate");
+          throw UnsupportedError("icmp predicate", *icmp);
       }
 
       #undef simple_icmp
@@ -512,6 +505,18 @@ private:
       stream << " else ";
       lower_value(stream, select->getFalseValue());
       stream << ")";
+    } else if (llvm::ExtractValueInst* extract = llvm::dyn_cast<llvm::ExtractValueInst>(inst)) {
+      stream << "let " << _names[inst] << " := ";
+      lower_value(stream, extract->getAggregateOperand());
+      lower_path(stream, extract->getIndices(), ".");
+    } else if (llvm::InsertValueInst* insert = llvm::dyn_cast<llvm::InsertValueInst>(inst)) {
+      stream << "let " << _names[inst] << " := { ";
+      lower_value(stream, insert->getAggregateOperand());
+      stream << " with ";
+      lower_path(stream, insert->getIndices(), "");
+      stream << " := ";
+      lower_value(stream, insert->getInsertedValueOperand());
+      stream << " }";
     } else if (llvm::CastInst* cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
       stream << "let " << _names[inst] << " := ";
       lower_cast(stream, cast->getOpcode(), cast->getOperand(0), cast->getType());
@@ -590,7 +595,7 @@ private:
       } else {
         stream << "let (mem, " << _names[inst] << ") ← ";
       }
-      stream << callee->getName().str() << " mem";
+      stream << lean_name(*callee) << " mem";
       for (llvm::Value* arg : call->args()) {
         stream << " ";
         lower_value(stream, arg);
@@ -633,7 +638,7 @@ public:
 
     compute_live_in(function);
 
-    _stream << "def " << function.getName().str() << " (mem : Mem)";
+    _stream << "def " << lean_name(function) << " (mem : Mem)";
     for (llvm::Argument& arg : function.args()) {
       _stream << " (" << _names[&arg] << " : ";
       lower_type(_stream, arg.getType());
