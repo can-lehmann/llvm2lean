@@ -1,42 +1,5 @@
 import QuickSort.Generated
 
-theorem Mem.cell_store (mem : Mem) (p q : Ptr) (v : BitVec 32) (r : BitVec 64 → BitVec 8 ⊕ Ptr)
-    (h : mem.regions q.1 = .inr r) :
-    (mem.store q v).cell p =
-      if p.1 = q.1 ∧ (p.2 - q.2).toNat < 4 then .inl (BitVec.setWidth 8 (v >>> (8 * (p.2 - q.2).toNat)))
-      else mem.cell p := by
-  obtain ⟨p1, p2⟩ := p
-  obtain ⟨q1, q2⟩ := q
-  simp only at h ⊢
-  by_cases e : p1 = q1
-  · subst e
-    simp [Mem.cell, Mem.store, Mem.write, h]
-  · simp [Mem.cell, Mem.store, Mem.write, e]
-
-theorem Mem.load_congr (mem mem' : Mem) (p : Ptr)
-    (h : ∀ i < 4, mem.cell (p.1, p.2 + BitVec.ofNat 64 i) = mem'.cell (p.1, p.2 + BitVec.ofNat 64 i)) :
-    mem.load p 32 = mem'.load p 32 := by
-  simp only [Mem.load, show List.range ((32 + 7) / 8) = [0, 1, 2, 3] from rfl, List.foldr]
-  rw [h 0 (by omega), h 1 (by omega), h 2 (by omega), h 3 (by omega)]
-
-theorem Mem.load_store_same (mem : Mem) (p : Ptr) (v : BitVec 32) (r : BitVec 64 → BitVec 8 ⊕ Ptr)
-    (h : mem.regions p.1 = .inr r) : (mem.store p v).load p 32 = v := by
-  simp only [Mem.load, show List.range ((32 + 7) / 8) = [0, 1, 2, 3] from rfl, List.foldr]
-  have hs : ∀ y : BitVec 64, p.2 + y - p.2 = y := fun y => by bv_omega
-  simp only [Mem.cell_store mem _ p v r h, hs]
-  simp
-  apply BitVec.eq_of_toNat_eq
-  simp
-  omega
-
-theorem Mem.load_store_ne (mem : Mem) (p q : Ptr) (v : BitVec 32) (r : BitVec 64 → BitVec 8 ⊕ Ptr)
-    (h : mem.regions q.1 = .inr r)
-    (hne : ∀ i < 4, ¬ (p.1 = q.1 ∧ (p.2 + BitVec.ofNat 64 i - q.2).toNat < 4)) :
-    (mem.store q v).load p 32 = mem.load p 32 := by
-  apply Mem.load_congr
-  intro i hi
-  rw [Mem.cell_store mem _ q v r h, ite_eq_right_of_eq_false _ _ (eq_false (hne i hi))]
-
 theorem Mem.regions_store_ne (mem : Mem) (q : Ptr) (v : BitVec 32) (id : Nat) (h : id ≠ q.1) :
     (mem.store q v).regions id = mem.regions id := by
   simp [Mem.store, Mem.write, h]
@@ -67,12 +30,14 @@ theorem Mem.view_store (mem : Mem) (a : Ptr) (x : BitVec 64) (v : BitVec 32)
   obtain ⟨hx₁, hx₂⟩ := hx.toNat
   by_cases hk : k = x.toInt
   · subst hk
-    simp only [Mem.view, ite_eq_left (And.intro hx.1 hx.2), BitVec.ofInt_toInt, Mem.load_store_same mem (a.1, a.2 + 4 * x) v r h]
+    simp only [Mem.view, ite_eq_left (And.intro hx.1 hx.2), BitVec.ofInt_toInt, Mem.load_store mem (a.1, a.2 + 4 * x) v 32 (by simp [h]) (by omega) (by omega)]
     simp
   · simp only [Mem.view, hk, ite_false]
     split
-    · rw [Mem.load_store_ne mem _ (a.1, a.2 + 4 * x) v r h]
-      intro i hi ⟨_, hlt⟩
+    · rw [Mem.load_store_of_disjoint]
+      intro i hi _
+      apply Nat.le_of_not_lt
+      intro hlt
       have hk' : (BitVec.ofInt 64 k).toNat = k.toNat := by
         simp [BitVec.toNat_ofInt]; omega
       have hne : (BitVec.ofInt 64 k) ≠ x := by
