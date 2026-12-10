@@ -1,3 +1,11 @@
+inductive LLVM.Error where
+  | undefined
+  | trap
+  | assertion
+  | assumption
+
+abbrev LLVM.M := ExceptT LLVM.Error Option
+
 abbrev Ptr := Nat × BitVec 64
 
 def Ptr.null : Ptr := (0, 0)
@@ -10,8 +18,16 @@ def Ptr.addr (ptr : Ptr) : BitVec 64 :=
 structure Mem where
   regions : Nat → Unit ⊕ (BitVec 64 → BitVec 8 ⊕ Ptr)
   next : Nat
+  input : Nat → Nat
+  inputPos : Nat
 
-instance : Inhabited Mem := ⟨⟨fun _ => Sum.inl (), 1⟩⟩
+instance : Inhabited Mem := ⟨⟨fun _ => Sum.inl (), 1, fun _ => 0, 0⟩⟩
+
+def LLVM.Correct (function : Mem → LLVM.M α) : Prop :=
+  ∀ mem, match (function mem).run with
+    | some (.ok _) => True
+    | some (.error .assumption) => True
+    | _ => False
 
 def Mem.cell (mem : Mem) (ptr : Ptr) : BitVec 8 ⊕ Ptr :=
   (mem.regions ptr.1).elim (fun _ => Sum.inl 0) (fun region => region ptr.2)
@@ -36,10 +52,17 @@ def Mem.storePtr (mem : Mem) (ptr : Ptr) (value : Ptr) : Mem :=
   mem.write ptr 8 (fun _ => Sum.inr value)
 
 def Mem.malloc (mem : Mem) (_size : BitVec 64) : Mem × Ptr :=
-  ({ regions := fun id => if id = mem.next then Sum.inr (fun _ => Sum.inl 0) else mem.regions id, next := mem.next + 1 }, (mem.next, 0))
+  ({ mem with regions := fun id => if id = mem.next then Sum.inr (fun _ => Sum.inl 0) else mem.regions id, next := mem.next + 1 }, (mem.next, 0))
 
 def Mem.free (mem : Mem) (ptr : Ptr) : Mem :=
   { mem with regions := fun id => if id = ptr.1 then Sum.inl () else mem.regions id }
+
+def Mem.any (mem : Mem) (w : Nat) : Mem × BitVec w :=
+  ({ mem with inputPos := mem.inputPos + 1 }, BitVec.ofNat w (mem.input mem.inputPos))
+
+def Mem.anyBool (mem : Mem) : Mem × Bool :=
+  let (mem, value) := mem.any 1
+  (mem, value.getLsbD 0)
 
 def Mem.memmove (mem : Mem) (dst src : Ptr) (size : BitVec w) : Mem :=
   mem.write dst size.toNat (fun i => mem.cell (src.1, src.2 + BitVec.ofNat 64 i))
@@ -160,36 +183,36 @@ def LLVM.uaddWithOverflow (x y : BitVec w) : BitVec w × Bool × Unit := (x + y,
 def LLVM.umulWithOverflow (x y : BitVec w) : BitVec w × Bool × Unit := (x * y, BitVec.umulOverflow x y, ())
 
 mutual
-def «quick_sort» (mem : Mem) (a11 : Ptr) (a12 : (BitVec 64)) (a13 : (BitVec 64)) : Option Mem :=
+def «quick_sort» (mem : Mem) (a11 : Ptr) (a12 : (BitVec 64)) (a13 : (BitVec 64)) : LLVM.M Mem :=
   b0 mem
 partial_fixpoint
 where
-  b0 (mem : Mem) : Option Mem := do
+  b0 (mem : Mem) : LLVM.M Mem := do
     let v14 := (BitVec.sle a13 a12)
     if v14 then (b1 mem) else (b2 mem)
   partial_fixpoint
-  b1 (mem : Mem) : Option Mem := do
+  b1 (mem : Mem) : LLVM.M Mem := do
     (b10 mem)
   partial_fixpoint
-  b2 (mem : Mem) : Option Mem := do
+  b2 (mem : Mem) : LLVM.M Mem := do
     let v15 := (let base := a11; (base.1, base.2 + (4 : (BitVec 64)) * a13))
     let v16 := (Mem.load mem v15 32)
     (b3 mem a12 a12 v16)
   partial_fixpoint
-  b3 (mem : Mem) (v17 : (BitVec 64)) (v18 : (BitVec 64)) (v16 : (BitVec 32)) : Option Mem := do
+  b3 (mem : Mem) (v17 : (BitVec 64)) (v18 : (BitVec 64)) (v16 : (BitVec 32)) : LLVM.M Mem := do
     let v19 := (BitVec.slt v18 a13)
     if v19 then (b5 mem v16 v17 v18) else (b4 mem v17)
   partial_fixpoint
-  b4 (mem : Mem) (v17 : (BitVec 64)) : Option Mem := do
+  b4 (mem : Mem) (v17 : (BitVec 64)) : LLVM.M Mem := do
     (b9 mem v17)
   partial_fixpoint
-  b5 (mem : Mem) (v16 : (BitVec 32)) (v17 : (BitVec 64)) (v18 : (BitVec 64)) : Option Mem := do
+  b5 (mem : Mem) (v16 : (BitVec 32)) (v17 : (BitVec 64)) (v18 : (BitVec 64)) : LLVM.M Mem := do
     let v20 := (let base := a11; (base.1, base.2 + (4 : (BitVec 64)) * v18))
     let v21 := (Mem.load mem v20 32)
     let v22 := (BitVec.slt v21 v16)
     if v22 then (b6 mem v16 v17 v18) else (b7 mem v17 v16 v18)
   partial_fixpoint
-  b6 (mem : Mem) (v16 : (BitVec 32)) (v17 : (BitVec 64)) (v18 : (BitVec 64)) : Option Mem := do
+  b6 (mem : Mem) (v16 : (BitVec 32)) (v17 : (BitVec 64)) (v18 : (BitVec 64)) : LLVM.M Mem := do
     let v23 := (let base := a11; (base.1, base.2 + (4 : (BitVec 64)) * v17))
     let v24 := (Mem.load mem v23 32)
     let v25 := (let base := a11; (base.1, base.2 + (4 : (BitVec 64)) * v18))
@@ -201,14 +224,14 @@ where
     let v29 := (v17 + (1 : (BitVec 64)))
     (b7 mem v29 v16 v18)
   partial_fixpoint
-  b7 (mem : Mem) (v30 : (BitVec 64)) (v16 : (BitVec 32)) (v18 : (BitVec 64)) : Option Mem := do
+  b7 (mem : Mem) (v30 : (BitVec 64)) (v16 : (BitVec 32)) (v18 : (BitVec 64)) : LLVM.M Mem := do
     (b8 mem v16 v18 v30)
   partial_fixpoint
-  b8 (mem : Mem) (v16 : (BitVec 32)) (v18 : (BitVec 64)) (v30 : (BitVec 64)) : Option Mem := do
+  b8 (mem : Mem) (v16 : (BitVec 32)) (v18 : (BitVec 64)) (v30 : (BitVec 64)) : LLVM.M Mem := do
     let v31 := (v18 + (1 : (BitVec 64)))
     (b3 mem v30 v31 v16)
   partial_fixpoint
-  b9 (mem : Mem) (v17 : (BitVec 64)) : Option Mem := do
+  b9 (mem : Mem) (v17 : (BitVec 64)) : LLVM.M Mem := do
     let v32 := (let base := a11; (base.1, base.2 + (4 : (BitVec 64)) * v17))
     let v33 := (Mem.load mem v32 32)
     let v34 := (let base := a11; (base.1, base.2 + (4 : (BitVec 64)) * a13))
@@ -223,7 +246,72 @@ where
     let mem ← «quick_sort» mem a11 v39 a13
     (b10 mem)
   partial_fixpoint
-  b10 (mem : Mem) : Option Mem := do
+  b10 (mem : Mem) : LLVM.M Mem := do
+    return mem
+  partial_fixpoint
+def «quick_sort_spec» (mem : Mem) : LLVM.M Mem :=
+  b40 mem
+partial_fixpoint
+where
+  b40 (mem : Mem) : LLVM.M Mem := do
+    let (mem, v51) := (Mem.any mem 32)
+    let v52 := (BitVec.sle (0 : (BitVec 32)) v51)
+    unless v52 do throw LLVM.Error.assumption
+    let v53 := (BitVec.signExtend 64 v51)
+    let v54 := ((4 : (BitVec 64)) * v53)
+    let (mem, v55) := (Mem.malloc mem v54)
+    (b41 mem (0 : (BitVec 32)) v51 v55)
+  partial_fixpoint
+  b41 (mem : Mem) (v56 : (BitVec 32)) (v51 : (BitVec 32)) (v55 : Ptr) : LLVM.M Mem := do
+    let v57 := (BitVec.slt v56 v51)
+    if v57 then (b43 mem v51 v55 v56) else (b42 mem v51 v55)
+  partial_fixpoint
+  b42 (mem : Mem) (v51 : (BitVec 32)) (v55 : Ptr) : LLVM.M Mem := do
+    (b45 mem v51 v55)
+  partial_fixpoint
+  b43 (mem : Mem) (v51 : (BitVec 32)) (v55 : Ptr) (v56 : (BitVec 32)) : LLVM.M Mem := do
+    let (mem, v58) := (Mem.any mem 32)
+    let v59 := (BitVec.signExtend 64 v56)
+    let v60 := (let base := v55; (base.1, base.2 + (4 : (BitVec 64)) * v59))
+    let mem := (Mem.store mem v60 v58)
+    (b44 mem v51 v55 v56)
+  partial_fixpoint
+  b44 (mem : Mem) (v51 : (BitVec 32)) (v55 : Ptr) (v56 : (BitVec 32)) : LLVM.M Mem := do
+    let v61 := (v56 + (1 : (BitVec 32)))
+    (b41 mem v61 v51 v55)
+  partial_fixpoint
+  b45 (mem : Mem) (v51 : (BitVec 32)) (v55 : Ptr) : LLVM.M Mem := do
+    let v62 := (v51 - (1 : (BitVec 32)))
+    let v63 := (BitVec.signExtend 64 v62)
+    let mem ← «quick_sort» mem v55 (0 : (BitVec 64)) v63
+    (b46 mem (0 : (BitVec 32)) v51 v55)
+  partial_fixpoint
+  b46 (mem : Mem) (v64 : (BitVec 32)) (v51 : (BitVec 32)) (v55 : Ptr) : LLVM.M Mem := do
+    let v65 := (v64 + (1 : (BitVec 32)))
+    let v66 := (BitVec.slt v65 v51)
+    if v66 then (b48 mem v51 v55 v64) else (b47 mem v55)
+  partial_fixpoint
+  b47 (mem : Mem) (v55 : Ptr) : LLVM.M Mem := do
+    (b50 mem v55)
+  partial_fixpoint
+  b48 (mem : Mem) (v51 : (BitVec 32)) (v55 : Ptr) (v64 : (BitVec 32)) : LLVM.M Mem := do
+    let v67 := (BitVec.signExtend 64 v64)
+    let v68 := (let base := v55; (base.1, base.2 + (4 : (BitVec 64)) * v67))
+    let v69 := (Mem.load mem v68 32)
+    let v70 := (v64 + (1 : (BitVec 32)))
+    let v71 := (BitVec.signExtend 64 v70)
+    let v72 := (let base := v55; (base.1, base.2 + (4 : (BitVec 64)) * v71))
+    let v73 := (Mem.load mem v72 32)
+    let v74 := (BitVec.sle v69 v73)
+    unless v74 do throw LLVM.Error.assertion
+    (b49 mem v51 v55 v64)
+  partial_fixpoint
+  b49 (mem : Mem) (v51 : (BitVec 32)) (v55 : Ptr) (v64 : (BitVec 32)) : LLVM.M Mem := do
+    let v75 := (v64 + (1 : (BitVec 32)))
+    (b46 mem v75 v51 v55)
+  partial_fixpoint
+  b50 (mem : Mem) (v55 : Ptr) : LLVM.M Mem := do
+    let mem := (Mem.free mem v55)
     return mem
   partial_fixpoint
 end
