@@ -188,12 +188,7 @@ private:
     }
   }
 
-  void lower_value(std::ostream& stream, llvm::Value* value, bool bool_as_bitvec = false) {
-    bool wrap_bool = bool_as_bitvec && value->getType()->isIntegerTy(1);
-    if (wrap_bool) {
-      stream << "(BitVec.ofBool ";
-    }
-
+  void lower_value(std::ostream& stream, llvm::Value* value) {
     if (_names.find(value) != _names.end()) {
       stream << _names[value];
     } else if (value->getType()->isIntegerTy(1) && llvm::isa<llvm::ConstantInt>(value)) {
@@ -211,7 +206,14 @@ private:
     } else {
       assert(false && "Unsupported value");
     }
-    if (wrap_bool) {
+  }
+
+  void lower_value_as_bitvec(std::ostream& stream, llvm::Value* value) {
+    if (!value->getType()->isIntegerTy(1)) {
+      lower_value(stream, value);
+    } else {
+      stream << "(BitVec.ofBool ";
+      lower_value(stream, value);
       stream << ")";
     }
   }
@@ -266,9 +268,9 @@ private:
             stream << "("; \
           } \
           stream << "(" function " "; \
-          lower_value(stream, binop->getOperand(0), true); \
+          lower_value_as_bitvec(stream, binop->getOperand(0)); \
           stream << " (BitVec.toNat "; \
-          lower_value(stream, binop->getOperand(1), true); \
+          lower_value_as_bitvec(stream, binop->getOperand(1)); \
           stream << "))"; \
           if (is_bool) { \
             stream << ".getLsbD 0)"; \
@@ -301,31 +303,30 @@ private:
 
       llvm::Value* lhs = icmp->getOperand(0);
       llvm::Value* rhs = icmp->getOperand(1);
-      bool is_relational = icmp->isRelational();
 
-      #define simple_icmp(Pred, op, reverse_operands) \
+      #define simple_icmp(Pred, op, reverse_operands, lower) \
         case llvm::CmpInst::Pred: \
           if (reverse_operands) { \
             std::swap(lhs, rhs); \
           } \
           stream << "(" op " "; \
-          lower_value(stream, lhs, is_relational); \
+          lower(stream, lhs); \
           stream << " "; \
-          lower_value(stream, rhs, is_relational); \
+          lower(stream, rhs); \
           stream << ")"; \
           break;
 
       switch (icmp->getPredicate()) {
-        simple_icmp(ICMP_EQ, "BEq.beq", false)
-        simple_icmp(ICMP_NE, "bne", false)
-        simple_icmp(ICMP_ULT, "BitVec.ult", false)
-        simple_icmp(ICMP_ULE, "BitVec.ule", false)
-        simple_icmp(ICMP_UGT, "BitVec.ult", true)
-        simple_icmp(ICMP_UGE, "BitVec.ule", true)
-        simple_icmp(ICMP_SLT, "BitVec.slt", false)
-        simple_icmp(ICMP_SLE, "BitVec.sle", false)
-        simple_icmp(ICMP_SGT, "BitVec.slt", true)
-        simple_icmp(ICMP_SGE, "BitVec.sle", true)
+        simple_icmp(ICMP_EQ, "BEq.beq", false, lower_value)
+        simple_icmp(ICMP_NE, "bne", false, lower_value)
+        simple_icmp(ICMP_ULT, "BitVec.ult", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_ULE, "BitVec.ule", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_UGT, "BitVec.ult", true, lower_value_as_bitvec)
+        simple_icmp(ICMP_UGE, "BitVec.ule", true, lower_value_as_bitvec)
+        simple_icmp(ICMP_SLT, "BitVec.slt", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_SLE, "BitVec.sle", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_SGT, "BitVec.slt", true, lower_value_as_bitvec)
+        simple_icmp(ICMP_SGE, "BitVec.sle", true, lower_value_as_bitvec)
         default:
           assert(false && "Unsupported icmp predicate");
       }
@@ -388,7 +389,7 @@ private:
         stream << " 0)";
       } else {
         stream << "(" << resize << " " << type->getIntegerBitWidth() << " ";
-        lower_value(stream, operand, true);
+        lower_value_as_bitvec(stream, operand);
         stream << ")";
       }
     } else if (llvm::LoadInst* load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
@@ -424,7 +425,7 @@ private:
       stream << "let mem := (Mem.store mem ";
       lower_value(stream, store->getPointerOperand());
       stream << " ";
-      lower_value(stream, value, true);
+      lower_value_as_bitvec(stream, value);
       stream << ")";
     } else if (llvm::GetElementPtrInst* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(inst)) {
       stream << "let " << _names[inst] << " := (";
