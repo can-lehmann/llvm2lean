@@ -208,6 +208,43 @@ private:
     }
   }
 
+  void lower_bool_as_bitvec(std::ostream& stream, llvm::Value* value) {
+    if (value->getType()->isIntegerTy(1)) {
+      stream << "(BitVec.ofBool ";
+      lower_value(stream, value);
+      stream << ")";
+    } else {
+      lower_value(stream, value);
+    }
+  }
+
+  void lower_integer_cast(std::ostream& stream, unsigned opcode, llvm::Value* operand, llvm::Type* type) {
+    switch (opcode) {
+      case llvm::Instruction::Trunc:
+        if (type->isIntegerTy(1)) {
+          stream << "(BitVec.getLsbD ";
+          lower_value(stream, operand);
+          stream << " 0)";
+          return;
+        }
+        [[fallthrough]];
+      case llvm::Instruction::ZExt:
+        stream << "(BitVec.setWidth ";
+        break;
+      case llvm::Instruction::SExt:
+        stream << "(BitVec.signExtend ";
+        break;
+      default:
+        throw std::runtime_error(std::string("Unsupported cast: ") + llvm::Instruction::getOpcodeName(opcode));
+    }
+    if (!type->isIntegerTy() || !operand->getType()->isIntegerTy()) {
+      throw std::runtime_error("Unsupported cast type");
+    }
+    stream << type->getIntegerBitWidth() << " ";
+    lower_bool_as_bitvec(stream, operand);
+    stream << ")";
+  }
+
   void lower_block_call(std::ostream& stream, llvm::BasicBlock* from, llvm::BasicBlock* to) {
     stream << "(" << _names[to] << " mem";
     for (llvm::PHINode& phi : to->phis()) {
@@ -252,29 +289,64 @@ private:
           stream << ")"; \
           break;
 
+      #define shift_binop(Kind, function) \
+        case llvm::Instruction::Kind: \
+          if (is_bool) { \
+            stream << "("; \
+          } \
+          stream << "(" function " "; \
+          lower_bool_as_bitvec(stream, binop->getOperand(0)); \
+          stream << " (BitVec.toNat "; \
+          lower_bool_as_bitvec(stream, binop->getOperand(1)); \
+          stream << "))"; \
+          if (is_bool) { \
+            stream << ".getLsbD 0)"; \
+          } \
+          break;
+
       switch (binop->getOpcode()) {
         simple_binop(Add, "+", "^^")
         simple_binop(Sub, "-", "^^")
         simple_binop(Mul, "*", "&&")
+        simple_binop(And, "&&&", "&&")
+        simple_binop(Or, "|||", "||")
+        simple_binop(Xor, "^^^", "^^")
         function_binop(UDiv, "BitVec.udiv")
         function_binop(SDiv, "BitVec.sdiv")
         function_binop(URem, "BitVec.umod")
         function_binop(SRem, "BitVec.srem")
+        shift_binop(Shl, "BitVec.shiftLeft")
+        shift_binop(LShr, "BitVec.ushiftRight")
+        shift_binop(AShr, "BitVec.sshiftRight")
         default:
           assert(false && "Unsupported binary operator");
       }
 
       #undef simple_binop
       #undef function_binop
+      #undef shift_binop
     } else if (llvm::ICmpInst* icmp = llvm::dyn_cast<llvm::ICmpInst>(inst)) {
       stream << "let " << _names[inst] << " := ";
 
-      #define simple_icmp(Pred, op, swap) \
+      llvm::Value* lhs = icmp->getOperand(0);
+      llvm::Value* rhs = icmp->getOperand(1);
+      auto lower_operand = [&](llvm::Value* operand) {
+        if (icmp->isRelational()) {
+          lower_bool_as_bitvec(stream, operand);
+        } else {
+          lower_value(stream, operand);
+        }
+      };
+
+      #define simple_icmp(Pred, op, reverse_operands) \
         case llvm::CmpInst::Pred: \
+          if (reverse_operands) { \
+            std::swap(lhs, rhs); \
+          } \
           stream << "(" op " "; \
-          lower_value(stream, icmp->getOperand(swap ? 1 : 0)); \
+          lower_operand(lhs); \
           stream << " "; \
-          lower_value(stream, icmp->getOperand(swap ? 0 : 1)); \
+          lower_operand(rhs); \
           stream << ")"; \
           break;
 
@@ -305,6 +377,30 @@ private:
       } else {
         lower_block_call(stream, br->getParent(), br->getSuccessor(0));
       }
+    } else if (llvm::SwitchInst* sw = llvm::dyn_cast<llvm::SwitchInst>(inst)) {
+      for (llvm::SwitchInst::CaseHandle handle : sw->cases()) {
+        stream << "if (BEq.beq ";
+        lower_value(stream, sw->getCondition());
+        stream << " ";
+        lower_value(stream, handle.getCaseValue());
+        stream << ") then ";
+        lower_block_call(stream, sw->getParent(), handle.getCaseSuccessor());
+        stream << " else ";
+      }
+      lower_block_call(stream, sw->getParent(), sw->getDefaultDest());
+    } else if (llvm::isa<llvm::UnreachableInst>(inst)) {
+      stream << "none";
+    } else if (llvm::SelectInst* select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+      stream << "let " << _names[inst] << " := (if ";
+      lower_value(stream, select->getCondition());
+      stream << " then ";
+      lower_value(stream, select->getTrueValue());
+      stream << " else ";
+      lower_value(stream, select->getFalseValue());
+      stream << ")";
+    } else if (llvm::CastInst* cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
+      stream << "let " << _names[inst] << " := ";
+      lower_integer_cast(stream, cast->getOpcode(), cast->getOperand(0), cast->getType());
     } else if (llvm::LoadInst* load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
       llvm::Type* type = load->getType();
       if (type->isPointerTy()) {
@@ -338,13 +434,7 @@ private:
       stream << "let mem := (Mem.store mem ";
       lower_value(stream, store->getPointerOperand());
       stream << " ";
-      if (value->getType()->isIntegerTy(1)) {
-        stream << "(BitVec.ofBool ";
-        lower_value(stream, value);
-        stream << ")";
-      } else {
-        lower_value(stream, value);
-      }
+      lower_bool_as_bitvec(stream, value);
       stream << ")";
     } else if (llvm::GetElementPtrInst* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(inst)) {
       stream << "let " << _names[inst] << " := (";
