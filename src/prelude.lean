@@ -107,6 +107,11 @@ theorem Mem.load_store (mem : Mem) (ptr : Ptr) (value : BitVec w) (w' : Nat)
     rw [Mem.store, Mem.cell_write, hoffset, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show i < 2 ^ 64 by omega), ite_eq_left ⟨rfl, halloc, by omega⟩]
     simp [Nat.shiftRight_eq_div_pow, Nat.pow_mul]
 
+@[simp] theorem Mem.load_store_self (mem : Mem) (ptr : Ptr) (value : BitVec w)
+    (halloc : (mem.regions ptr.1).isRight) (hsize : (w + 7) / 8 ≤ 2 ^ 64) :
+    (mem.store ptr value).load ptr w = value := by
+  simpa using Mem.load_store mem ptr value w halloc (Nat.le_refl _) hsize
+
 def LLVM.ctpop (x : BitVec w) : BitVec w :=
   BitVec.ofNat w ((List.range w).countP (fun i => x.getLsbD i))
 
