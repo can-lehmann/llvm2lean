@@ -208,6 +208,16 @@ private:
     }
   }
 
+  void lower_value_as_bitvec(std::ostream& stream, llvm::Value* value) {
+    if (value->getType()->isIntegerTy(1)) {
+      stream << "(BitVec.ofBool ";
+      lower_value(stream, value);
+      stream << ")";
+    } else {
+      lower_value(stream, value);
+    }
+  }
+
   void lower_block_call(std::ostream& stream, llvm::BasicBlock* from, llvm::BasicBlock* to) {
     stream << "(" << _names[to] << " mem";
     for (llvm::PHINode& phi : to->phis()) {
@@ -252,43 +262,71 @@ private:
           stream << ")"; \
           break;
 
+      #define shift_binop(Kind, function) \
+        case llvm::Instruction::Kind: \
+          if (is_bool) { \
+            stream << "("; \
+          } \
+          stream << "(" function " "; \
+          lower_value_as_bitvec(stream, binop->getOperand(0)); \
+          stream << " (BitVec.toNat "; \
+          lower_value_as_bitvec(stream, binop->getOperand(1)); \
+          stream << "))"; \
+          if (is_bool) { \
+            stream << ".getLsbD 0)"; \
+          } \
+          break;
+
       switch (binop->getOpcode()) {
         simple_binop(Add, "+", "^^")
         simple_binop(Sub, "-", "^^")
         simple_binop(Mul, "*", "&&")
+        simple_binop(And, "&&&", "&&")
+        simple_binop(Or, "|||", "||")
+        simple_binop(Xor, "^^^", "^^")
         function_binop(UDiv, "BitVec.udiv")
         function_binop(SDiv, "BitVec.sdiv")
         function_binop(URem, "BitVec.umod")
         function_binop(SRem, "BitVec.srem")
+        shift_binop(Shl, "BitVec.shiftLeft")
+        shift_binop(LShr, "BitVec.ushiftRight")
+        shift_binop(AShr, "BitVec.sshiftRight")
         default:
           assert(false && "Unsupported binary operator");
       }
 
       #undef simple_binop
       #undef function_binop
+      #undef shift_binop
     } else if (llvm::ICmpInst* icmp = llvm::dyn_cast<llvm::ICmpInst>(inst)) {
       stream << "let " << _names[inst] << " := ";
 
-      #define simple_icmp(Pred, op, swap) \
+      llvm::Value* lhs = icmp->getOperand(0);
+      llvm::Value* rhs = icmp->getOperand(1);
+
+      #define simple_icmp(Pred, op, reverse_operands, lower) \
         case llvm::CmpInst::Pred: \
+          if (reverse_operands) { \
+            std::swap(lhs, rhs); \
+          } \
           stream << "(" op " "; \
-          lower_value(stream, icmp->getOperand(swap ? 1 : 0)); \
+          lower(stream, lhs); \
           stream << " "; \
-          lower_value(stream, icmp->getOperand(swap ? 0 : 1)); \
+          lower(stream, rhs); \
           stream << ")"; \
           break;
 
       switch (icmp->getPredicate()) {
-        simple_icmp(ICMP_EQ, "BEq.beq", false)
-        simple_icmp(ICMP_NE, "bne", false)
-        simple_icmp(ICMP_ULT, "BitVec.ult", false)
-        simple_icmp(ICMP_ULE, "BitVec.ule", false)
-        simple_icmp(ICMP_UGT, "BitVec.ult", true)
-        simple_icmp(ICMP_UGE, "BitVec.ule", true)
-        simple_icmp(ICMP_SLT, "BitVec.slt", false)
-        simple_icmp(ICMP_SLE, "BitVec.sle", false)
-        simple_icmp(ICMP_SGT, "BitVec.slt", true)
-        simple_icmp(ICMP_SGE, "BitVec.sle", true)
+        simple_icmp(ICMP_EQ, "BEq.beq", false, lower_value)
+        simple_icmp(ICMP_NE, "bne", false, lower_value)
+        simple_icmp(ICMP_ULT, "BitVec.ult", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_ULE, "BitVec.ule", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_UGT, "BitVec.ult", true, lower_value_as_bitvec)
+        simple_icmp(ICMP_UGE, "BitVec.ule", true, lower_value_as_bitvec)
+        simple_icmp(ICMP_SLT, "BitVec.slt", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_SLE, "BitVec.sle", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_SGT, "BitVec.slt", true, lower_value_as_bitvec)
+        simple_icmp(ICMP_SGE, "BitVec.sle", true, lower_value_as_bitvec)
         default:
           assert(false && "Unsupported icmp predicate");
       }
@@ -304,6 +342,55 @@ private:
         lower_block_call(stream, br->getParent(), br->getSuccessor(1));
       } else {
         lower_block_call(stream, br->getParent(), br->getSuccessor(0));
+      }
+    } else if (llvm::SwitchInst* sw = llvm::dyn_cast<llvm::SwitchInst>(inst)) {
+      for (llvm::SwitchInst::CaseHandle handle : sw->cases()) {
+        stream << "if (BEq.beq ";
+        lower_value(stream, sw->getCondition());
+        stream << " ";
+        lower_value(stream, handle.getCaseValue());
+        stream << ") then ";
+        lower_block_call(stream, sw->getParent(), handle.getCaseSuccessor());
+        stream << " else ";
+      }
+      lower_block_call(stream, sw->getParent(), sw->getDefaultDest());
+    } else if (llvm::isa<llvm::UnreachableInst>(inst)) {
+      stream << "none";
+    } else if (llvm::SelectInst* select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+      stream << "let " << _names[inst] << " := (if ";
+      lower_value(stream, select->getCondition());
+      stream << " then ";
+      lower_value(stream, select->getTrueValue());
+      stream << " else ";
+      lower_value(stream, select->getFalseValue());
+      stream << ")";
+    } else if (llvm::CastInst* cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
+      llvm::Value* operand = cast->getOperand(0);
+      llvm::Type* type = cast->getType();
+      const char* resize;
+      switch (cast->getOpcode()) {
+        case llvm::Instruction::Trunc:
+        case llvm::Instruction::ZExt:
+          resize = "BitVec.setWidth";
+          break;
+        case llvm::Instruction::SExt:
+          resize = "BitVec.signExtend";
+          break;
+        default:
+          throw std::runtime_error(std::string("Unsupported cast: ") + cast->getOpcodeName());
+      }
+      if (!type->isIntegerTy() || !operand->getType()->isIntegerTy()) {
+        throw std::runtime_error("Unsupported cast type");
+      }
+      stream << "let " << _names[inst] << " := ";
+      if (cast->getOpcode() == llvm::Instruction::Trunc && type->isIntegerTy(1)) {
+        stream << "(BitVec.getLsbD ";
+        lower_value(stream, operand);
+        stream << " 0)";
+      } else {
+        stream << "(" << resize << " " << type->getIntegerBitWidth() << " ";
+        lower_value_as_bitvec(stream, operand);
+        stream << ")";
       }
     } else if (llvm::LoadInst* load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
       llvm::Type* type = load->getType();
@@ -338,13 +425,7 @@ private:
       stream << "let mem := (Mem.store mem ";
       lower_value(stream, store->getPointerOperand());
       stream << " ";
-      if (value->getType()->isIntegerTy(1)) {
-        stream << "(BitVec.ofBool ";
-        lower_value(stream, value);
-        stream << ")";
-      } else {
-        lower_value(stream, value);
-      }
+      lower_value_as_bitvec(stream, value);
       stream << ")";
     } else if (llvm::GetElementPtrInst* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(inst)) {
       stream << "let " << _names[inst] << " := (";
