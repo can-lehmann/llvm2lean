@@ -29,6 +29,7 @@
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/InstIterator.h>
 #include <llvm/IR/ModuleSlotTracker.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FileSystem.h>
@@ -183,7 +184,7 @@ private:
       lower_value(stream, index);
     } else {
       stream << "(BitVec.signExtend 64 ";
-      lower_value(stream, index);
+      lower_value_as_bitvec(stream, index);
       stream << ")";
     }
   }
@@ -203,6 +204,10 @@ private:
       stream << ")";
     } else if (llvm::isa<llvm::ConstantPointerNull>(value)) {
       stream << "Ptr.null";
+    } else if (llvm::GEPOperator* gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
+      lower_gep(stream, gep);
+    } else if (llvm::ConstantExpr* expr = llvm::dyn_cast<llvm::ConstantExpr>(value); expr && expr->isCast()) {
+      lower_cast(stream, expr->getOpcode(), expr->getOperand(0), expr->getType());
     } else {
       assert(false && "Unsupported value");
     }
@@ -216,6 +221,53 @@ private:
     } else {
       lower_value(stream, value);
     }
+  }
+
+  void lower_cast(std::ostream& stream, unsigned opcode, llvm::Value* operand, llvm::Type* type) {
+    if (opcode == llvm::Instruction::BitCast && operand->getType() == type) {
+      lower_value(stream, operand);
+      return;
+    }
+    const char* resize;
+    switch (opcode) {
+      case llvm::Instruction::Trunc:
+      case llvm::Instruction::ZExt:
+        resize = "BitVec.setWidth";
+        break;
+      case llvm::Instruction::SExt:
+        resize = "BitVec.signExtend";
+        break;
+      default:
+        throw std::runtime_error(std::string("Unsupported cast: ") + llvm::Instruction::getOpcodeName(opcode));
+    }
+    if (!type->isIntegerTy() || !operand->getType()->isIntegerTy()) {
+      throw std::runtime_error("Unsupported cast type");
+    }
+    if (opcode == llvm::Instruction::Trunc && type->isIntegerTy(1)) {
+      stream << "(BitVec.getLsbD ";
+      lower_value(stream, operand);
+      stream << " 0)";
+    } else {
+      stream << "(" << resize << " " << type->getIntegerBitWidth() << " ";
+      lower_value_as_bitvec(stream, operand);
+      stream << ")";
+    }
+  }
+
+  void lower_gep(std::ostream& stream, llvm::GEPOperator* gep) {
+    stream << "(let base := ";
+    lower_value(stream, gep->getPointerOperand());
+    stream << "; (base.1, base.2";
+    for (llvm::gep_type_iterator it = llvm::gep_type_begin(gep); it != llvm::gep_type_end(gep); ++it) {
+      if (llvm::StructType* struct_type = it.getStructTypeOrNull()) {
+        unsigned field = llvm::cast<llvm::ConstantInt>(it.getOperand())->getZExtValue();
+        stream << " + (" << _data_layout.getStructLayout(struct_type)->getElementOffset(field).getFixedValue() << " : (BitVec 64))";
+      } else {
+        stream << " + (" << it.getSequentialElementStride(_data_layout).getFixedValue() << " : (BitVec 64)) * ";
+        lower_index(stream, it.getOperand());
+      }
+    }
+    stream << "))";
   }
 
   void lower_block_call(std::ostream& stream, llvm::BasicBlock* from, llvm::BasicBlock* to) {
@@ -365,33 +417,21 @@ private:
       lower_value(stream, select->getFalseValue());
       stream << ")";
     } else if (llvm::CastInst* cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
-      llvm::Value* operand = cast->getOperand(0);
-      llvm::Type* type = cast->getType();
-      const char* resize;
-      switch (cast->getOpcode()) {
-        case llvm::Instruction::Trunc:
-        case llvm::Instruction::ZExt:
-          resize = "BitVec.setWidth";
-          break;
-        case llvm::Instruction::SExt:
-          resize = "BitVec.signExtend";
-          break;
-        default:
-          throw std::runtime_error(std::string("Unsupported cast: ") + cast->getOpcodeName());
-      }
-      if (!type->isIntegerTy() || !operand->getType()->isIntegerTy()) {
-        throw std::runtime_error("Unsupported cast type");
-      }
       stream << "let " << _names[inst] << " := ";
-      if (cast->getOpcode() == llvm::Instruction::Trunc && type->isIntegerTy(1)) {
-        stream << "(BitVec.getLsbD ";
-        lower_value(stream, operand);
-        stream << " 0)";
-      } else {
-        stream << "(" << resize << " " << type->getIntegerBitWidth() << " ";
-        lower_value_as_bitvec(stream, operand);
+      lower_cast(stream, cast->getOpcode(), cast->getOperand(0), cast->getType());
+    } else if (llvm::AllocaInst* alloca = llvm::dyn_cast<llvm::AllocaInst>(inst)) {
+      llvm::TypeSize size = _data_layout.getTypeAllocSize(alloca->getAllocatedType());
+      if (size.isScalable()) {
+        throw std::runtime_error("Unsupported scalable alloca");
+      }
+      stream << "let (mem, " << _names[inst] << ") := Mem.malloc mem (";
+      stream << "(" << size.getFixedValue() << " : BitVec 64)";
+      if (alloca->isArrayAllocation()) {
+        stream << " * (BitVec.setWidth 64 ";
+        lower_value_as_bitvec(stream, alloca->getArraySize());
         stream << ")";
       }
+      stream << ")";
     } else if (llvm::LoadInst* load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
       llvm::Type* type = load->getType();
       if (type->isPointerTy()) {
@@ -428,21 +468,8 @@ private:
       lower_value_as_bitvec(stream, value);
       stream << ")";
     } else if (llvm::GetElementPtrInst* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(inst)) {
-      stream << "let " << _names[inst] << " := (";
-      lower_value(stream, gep->getPointerOperand());
-      stream << ".1, ";
-      lower_value(stream, gep->getPointerOperand());
-      stream << ".2";
-      for (llvm::gep_type_iterator it = llvm::gep_type_begin(gep); it != llvm::gep_type_end(gep); ++it) {
-        if (llvm::StructType* struct_type = it.getStructTypeOrNull()) {
-          unsigned field = llvm::cast<llvm::ConstantInt>(it.getOperand())->getZExtValue();
-          stream << " + (" << _data_layout.getStructLayout(struct_type)->getElementOffset(field).getFixedValue() << " : (BitVec 64))";
-        } else {
-          stream << " + (" << it.getSequentialElementStride(_data_layout).getFixedValue() << " : (BitVec 64)) * ";
-          lower_index(stream, it.getOperand());
-        }
-      }
-      stream << ")";
+      stream << "let " << _names[inst] << " := ";
+      lower_gep(stream, llvm::cast<llvm::GEPOperator>(gep));
     } else if (llvm::CallInst* call = llvm::dyn_cast<llvm::CallInst>(inst)) {
       llvm::Function* callee = call->getCalledFunction();
       if (callee && callee->isDeclaration() && callee->getName() == "malloc") {
