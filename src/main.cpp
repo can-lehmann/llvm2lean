@@ -587,6 +587,27 @@ private:
         stream << ")\n";
         return;
       }
+      if (callee && callee->isDeclaration() && callee->getName().starts_with("__l2l_any_")) {
+        stream << "let (mem, " << _names[inst] << ") := ";
+        if (call->getType()->isIntegerTy(1)) {
+          stream << "(Mem.anyBool mem)\n";
+        } else {
+          stream << "(Mem.any mem " << call->getType()->getIntegerBitWidth() << ")\n";
+        }
+        return;
+      }
+      if (callee && callee->isDeclaration() && callee->getName() == "__l2l_assert") {
+        stream << "unless ";
+        lower_value(stream, call->getArgOperand(0));
+        stream << " do throw LLVM.Error.assertion\n";
+        return;
+      }
+      if (callee && callee->isDeclaration() && callee->getName() == "__l2l_assume") {
+        stream << "unless ";
+        lower_value(stream, call->getArgOperand(0));
+        stream << " do throw LLVM.Error.assumption\n";
+        return;
+      }
       if (!callee || callee->isDeclaration()) {
         throw std::runtime_error("Unsupported call target");
       }

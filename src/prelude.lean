@@ -1,6 +1,8 @@
 inductive LLVM.Error where
   | undefined
   | trap
+  | assertion
+  | assumption
 
 abbrev LLVM.M := ExceptT LLVM.Error Option
 
@@ -16,8 +18,10 @@ def Ptr.addr (ptr : Ptr) : BitVec 64 :=
 structure Mem where
   regions : Nat → Unit ⊕ (BitVec 64 → BitVec 8 ⊕ Ptr)
   next : Nat
+  input : Nat → Nat
+  inputPos : Nat
 
-instance : Inhabited Mem := ⟨⟨fun _ => Sum.inl (), 1⟩⟩
+instance : Inhabited Mem := ⟨⟨fun _ => Sum.inl (), 1, fun _ => 0, 0⟩⟩
 
 def Mem.cell (mem : Mem) (ptr : Ptr) : BitVec 8 ⊕ Ptr :=
   (mem.regions ptr.1).elim (fun _ => Sum.inl 0) (fun region => region ptr.2)
@@ -42,10 +46,17 @@ def Mem.storePtr (mem : Mem) (ptr : Ptr) (value : Ptr) : Mem :=
   mem.write ptr 8 (fun _ => Sum.inr value)
 
 def Mem.malloc (mem : Mem) (_size : BitVec 64) : Mem × Ptr :=
-  ({ regions := fun id => if id = mem.next then Sum.inr (fun _ => Sum.inl 0) else mem.regions id, next := mem.next + 1 }, (mem.next, 0))
+  ({ mem with regions := fun id => if id = mem.next then Sum.inr (fun _ => Sum.inl 0) else mem.regions id, next := mem.next + 1 }, (mem.next, 0))
 
 def Mem.free (mem : Mem) (ptr : Ptr) : Mem :=
   { mem with regions := fun id => if id = ptr.1 then Sum.inl () else mem.regions id }
+
+def Mem.any (mem : Mem) (w : Nat) : Mem × BitVec w :=
+  ({ mem with inputPos := mem.inputPos + 1 }, BitVec.ofNat w (mem.input mem.inputPos))
+
+def Mem.anyBool (mem : Mem) : Mem × Bool :=
+  let (mem, value) := mem.any 1
+  (mem, value.getLsbD 0)
 
 def Mem.memmove (mem : Mem) (dst src : Ptr) (size : BitVec w) : Mem :=
   mem.write dst size.toNat (fun i => mem.cell (src.1, src.2 + BitVec.ofNat 64 i))
