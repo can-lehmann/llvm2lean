@@ -17,6 +17,37 @@ void __l2l_assume(bool cond);
 
 #ifdef __cplusplus
 }
+
+#include <type_traits>
+
+namespace l2l {
+
+template <class T>
+__attribute__((always_inline)) inline T any() {
+  static_assert(std::is_integral_v<T>, "l2l::any requires an integral type");
+  if constexpr (std::is_same_v<T, bool>) {
+    return __l2l_any_i1();
+  } else if constexpr (sizeof(T) == 1) {
+    return __l2l_any_i8();
+  } else if constexpr (sizeof(T) == 2) {
+    return __l2l_any_i16();
+  } else if constexpr (sizeof(T) == 4) {
+    return __l2l_any_i32();
+  } else {
+    static_assert(sizeof(T) == 8, "l2l::any requires an integral type of at most 64 bits");
+    return __l2l_any_i64();
+  }
+}
+
+__attribute__((always_inline)) inline void (assert)(bool cond) {
+  __l2l_assert(cond);
+}
+
+__attribute__((always_inline)) inline void assume(bool cond) {
+  __l2l_assume(cond);
+}
+
+}
 #endif
 
 #endif
