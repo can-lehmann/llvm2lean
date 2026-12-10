@@ -28,6 +28,7 @@
 #include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/InstIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/ModuleSlotTracker.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Support/CommandLine.h>
@@ -90,6 +91,20 @@ def Mem.malloc (mem : Mem) (_size : BitVec 64) : Mem × Ptr :=
 
 def Mem.free (mem : Mem) (ptr : Ptr) : Mem :=
   { mem with regions := fun id => if id = ptr.1 then Sum.inl () else mem.regions id }
+
+def Mem.memcpy (mem : Mem) (dst src : Ptr) (size : BitVec w) : Mem :=
+  mem.write dst size.toNat (fun i => mem.cell (src.1, src.2 + BitVec.ofNat 64 i))
+
+def Mem.memset (mem : Mem) (dst : Ptr) (value : BitVec 8) (size : BitVec w) : Mem :=
+  mem.write dst size.toNat (fun _ => Sum.inl value)
+
+def LLVM.ctpop (x : BitVec w) : BitVec w :=
+  BitVec.ofNat w ((List.range w).countP (fun i => x.getLsbD i))
+
+def LLVM.umin (x y : BitVec w) : BitVec w := if x.ult y then x else y
+def LLVM.umax (x y : BitVec w) : BitVec w := if x.ult y then y else x
+def LLVM.smin (x y : BitVec w) : BitVec w := if x.slt y then x else y
+def LLVM.smax (x y : BitVec w) : BitVec w := if x.slt y then y else x
 
 )";
 
@@ -230,8 +245,75 @@ private:
     stream << ")";
   }
 
+  void lower_intrinsic(std::ostream& stream, llvm::IntrinsicInst* call) {
+    const char* function;
+    unsigned operand_count;
+    switch (call->getIntrinsicID()) {
+      case llvm::Intrinsic::lifetime_start:
+      case llvm::Intrinsic::lifetime_end:
+      case llvm::Intrinsic::assume:
+      case llvm::Intrinsic::experimental_noalias_scope_decl:
+      case llvm::Intrinsic::invariant_end:
+        return;
+      case llvm::Intrinsic::invariant_start:
+        stream << "    let " << _names[call] << " := Ptr.null\n";
+        return;
+      case llvm::Intrinsic::trap:
+        stream << "    let _ ← (none : Option Unit)\n";
+        return;
+      case llvm::Intrinsic::memcpy:
+      case llvm::Intrinsic::memmove:
+        function = "Mem.memcpy";
+        operand_count = 3;
+        break;
+      case llvm::Intrinsic::memset:
+        function = "Mem.memset";
+        operand_count = 3;
+        break;
+      #define integer_intrinsic(ID, name, count) \
+        case llvm::Intrinsic::ID: \
+          function = name; \
+          operand_count = count; \
+          break;
+      integer_intrinsic(ctpop, "LLVM.ctpop", 1)
+      integer_intrinsic(cttz, "BitVec.ctz", 1)
+      integer_intrinsic(ctlz, "BitVec.clz", 1)
+      integer_intrinsic(abs, "BitVec.abs", 1)
+      integer_intrinsic(umin, "LLVM.umin", 2)
+      integer_intrinsic(umax, "LLVM.umax", 2)
+      integer_intrinsic(smin, "LLVM.smin", 2)
+      integer_intrinsic(smax, "LLVM.smax", 2)
+      #undef integer_intrinsic
+      default:
+        throw std::runtime_error("Unsupported intrinsic: " + call->getCalledFunction()->getName().str());
+    }
+
+    llvm::Type* result = call->getType();
+    if (result->isVectorTy() || call->getArgOperand(0)->getType()->isVectorTy()) {
+      throw std::runtime_error("Unsupported vector intrinsic");
+    }
+    if (result->isVoidTy()) {
+      stream << "    let mem := (" << function << " mem";
+    } else {
+      stream << "    let " << _names[call] << " := (" << function;
+    }
+    for (unsigned index = 0; index < operand_count; ++index) {
+      stream << " ";
+      lower_value_as_bitvec(stream, call->getArgOperand(index));
+    }
+    stream << ")";
+    if (result->isIntegerTy(1)) {
+      stream << ".getLsbD 0";
+    }
+    stream << "\n";
+  }
+
   void lower_inst(std::ostream& stream, llvm::Instruction* inst) {
     if (llvm::isa<llvm::PHINode>(inst)) {
+      return;
+    }
+    if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
+      lower_intrinsic(stream, intrinsic);
       return;
     }
 
