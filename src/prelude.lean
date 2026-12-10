@@ -59,6 +59,32 @@ theorem Mem.cell_write (mem : Mem) (ptr target : Ptr) (size : Nat) (cell : Nat �
   unfold Mem.cell Mem.write
   by_cases h : target.1 = ptr.1 <;> cases hr : mem.regions target.1 <;> simp_all
 
+theorem Mem.regions_write_ne (mem : Mem) (ptr : Ptr) (size : Nat) (cell : Nat → BitVec 8 ⊕ Ptr) (id : Nat)
+    (h : id ≠ ptr.1) :
+    (mem.write ptr size cell).regions id = mem.regions id := by
+  simp [Mem.write, h]
+
+theorem Mem.isRight_regions_write (mem : Mem) (ptr : Ptr) (size : Nat) (cell : Nat → BitVec 8 ⊕ Ptr) (id : Nat)
+    (h : (mem.regions id).isRight) :
+    ((mem.write ptr size cell).regions id).isRight := by
+  unfold Mem.write
+  by_cases hid : id = ptr.1 <;> cases hr : mem.regions id <;> simp_all
+
+theorem Mem.next_write (mem : Mem) (ptr : Ptr) (size : Nat) (cell : Nat → BitVec 8 ⊕ Ptr) :
+    (mem.write ptr size cell).next = mem.next := rfl
+
+theorem Mem.regions_store_ne (mem : Mem) (ptr : Ptr) (value : BitVec w) (id : Nat) (h : id ≠ ptr.1) :
+    (mem.store ptr value).regions id = mem.regions id :=
+  Mem.regions_write_ne _ _ _ _ _ h
+
+theorem Mem.isRight_regions_store (mem : Mem) (ptr : Ptr) (value : BitVec w) (id : Nat)
+    (h : (mem.regions id).isRight) :
+    ((mem.store ptr value).regions id).isRight :=
+  Mem.isRight_regions_write _ _ _ _ _ h
+
+theorem Mem.next_store (mem : Mem) (ptr : Ptr) (value : BitVec w) :
+    (mem.store ptr value).next = mem.next := rfl
+
 theorem Mem.load_congr {mem mem' : Mem} {ptr : Ptr} {w : Nat}
     (h : ∀ i < (w + 7) / 8, mem.cell (ptr.1, ptr.2 + BitVec.ofNat 64 i) = mem'.cell (ptr.1, ptr.2 + BitVec.ofNat 64 i)) :
     mem.load ptr w = mem'.load ptr w := by
@@ -111,6 +137,17 @@ theorem Mem.load_store (mem : Mem) (ptr : Ptr) (value : BitVec w) (w' : Nat)
     (halloc : (mem.regions ptr.1).isRight) (hsize : (w + 7) / 8 ≤ 2 ^ 64) :
     (mem.store ptr value).load ptr w = value := by
   simpa using Mem.load_store mem ptr value w halloc (Nat.le_refl _) hsize
+
+theorem Mem.load_store_index_ne (mem : Mem) (base : Ptr) (n i j : BitVec 64) (value : BitVec w) (w' : Nat)
+    (hw : (w + 7) / 8 ≤ n.toNat) (hw' : (w' + 7) / 8 ≤ n.toNat) (hij : i ≠ j)
+    (hi : n.toNat * (i.toNat + 1) ≤ 2 ^ 64) (hj : n.toNat * (j.toNat + 1) ≤ 2 ^ 64) :
+    (mem.store (base.1, base.2 + n * j) value).load (base.1, base.2 + n * i) w' = mem.load (base.1, base.2 + n * i) w' := by
+  apply Mem.load_store_of_disjoint
+  intro k hk _
+  have hsep : i.toNat + 1 ≤ j.toNat ∨ j.toNat + 1 ≤ i.toNat := by bv_omega
+  replace hsep := hsep.imp (Nat.mul_le_mul_left n.toNat) (Nat.mul_le_mul_left n.toNat)
+  simp only [Nat.mul_add, Nat.mul_one] at hsep hi hj
+  bv_omega
 
 def LLVM.ctpop (x : BitVec w) : BitVec w :=
   BitVec.ofNat w ((List.range w).countP (fun i => x.getLsbD i))
