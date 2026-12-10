@@ -50,7 +50,6 @@ def Mem.memcpy (mem : Mem) (dst src : Ptr) (size : BitVec w) : Mem :=
 def Mem.memset (mem : Mem) (dst : Ptr) (value : BitVec 8) (size : BitVec w) : Mem :=
   mem.write dst size.toNat (fun _ => Sum.inl value)
 
-
 theorem Mem.cell_write (mem : Mem) (ptr target : Ptr) (size : Nat) (cell : Nat → BitVec 8 ⊕ Ptr) :
     (mem.write ptr size cell).cell target =
       if target.1 = ptr.1 ∧ (mem.regions target.1).isRight ∧ (target.2 - ptr.2).toNat < size then
@@ -69,59 +68,38 @@ theorem Mem.load_congr {mem mem' : Mem} {ptr : Ptr} {w : Nat}
   generalize List.range ((w + 7) / 8) = l at h
   induction l with
   | nil => rfl
-  | cons i l ih =>
-    rw [List.foldr_cons, List.foldr_cons, h i List.mem_cons_self, ih (fun j hj => h j (List.mem_cons_of_mem i hj))]
+  | cons i l ih => simp_all
 
 theorem Mem.load_write_of_disjoint (mem : Mem) (ptr target : Ptr) (size : Nat) (cell : Nat → BitVec 8 ⊕ Ptr) (w : Nat)
     (h : ∀ i < (w + 7) / 8, target.1 = ptr.1 → size ≤ (target.2 + BitVec.ofNat 64 i - ptr.2).toNat) :
     (mem.write ptr size cell).load target w = mem.load target w := by
   apply Mem.load_congr
   intro i hi
-  rw [Mem.cell_write]
-  split
-  · next hc => exact absurd hc.2.2 (Nat.not_lt.mpr (h i hi hc.1))
-  · rfl
-
-theorem Mem.foldr_bytes (f : Nat → Nat) (l : List Nat) (acc : Nat) :
-    l.foldr (fun i acc => f i + acc * 256) acc = l.foldr (fun i acc => f i + acc * 256) 0 + acc * 256 ^ l.length := by
-  induction l with
-  | nil => simp
-  | cons i l ih =>
-    simp only [List.foldr_cons, List.length_cons, ih, Nat.pow_succ, Nat.add_mul, Nat.mul_assoc]
-    omega
-
-theorem Mem.foldr_range_bytes (f : Nat → Nat) (y n : Nat) (h : ∀ i < n, f i = y / 256 ^ i % 256) :
-    (List.range n).foldr (fun i acc => f i + acc * 256) 0 = y % 256 ^ n := by
-  induction n with
-  | zero => simp [Nat.mod_one]
-  | succ n ih =>
-    rw [List.range_succ, List.foldr_append, List.foldr_cons, List.foldr_nil, Mem.foldr_bytes,
-      ih (fun i hi => h i (by omega)), h n (by omega), List.length_range, Nat.pow_succ, Nat.mod_mul]
-    simp [Nat.mul_comm]
-
-theorem Mem.load_of_cells (mem : Mem) (ptr : Ptr) (w y : Nat)
-    (h : ∀ i < (w + 7) / 8, mem.cell (ptr.1, ptr.2 + BitVec.ofNat 64 i) = Sum.inl (BitVec.ofNat 8 (y / 256 ^ i))) :
-    mem.load ptr w = BitVec.ofNat w y := by
-  unfold Mem.load
-  rw [Mem.foldr_range_bytes _ y _ (fun i hi => by simp [h i hi])]
-  apply BitVec.eq_of_toNat_eq
-  simp only [BitVec.toNat_ofNat]
-  apply Nat.mod_mod_of_dvd
-  rw [show (256 : Nat) = 2 ^ 8 from rfl, ← Nat.pow_mul]
-  exact Nat.pow_dvd_pow 2 (by omega)
+  rw [Mem.cell_write, ite_eq_right_iff]
+  intro hc
+  exact absurd hc.2.2 (Nat.not_lt.mpr (h i hi hc.1))
 
 theorem Mem.load_store (mem : Mem) (ptr : Ptr) (value : BitVec w) (w' : Nat)
     (halloc : (mem.regions ptr.1).isRight) (hw : (w' + 7) / 8 ≤ (w + 7) / 8) (hsize : (w' + 7) / 8 ≤ 2 ^ 64) :
     (mem.store ptr value).load ptr w' = value.setWidth w' := by
-  rw [Mem.load_of_cells _ _ _ value.toNat]
+  have bytes (f : Nat → Nat) (y n : Nat) (h : ∀ i < n, f i = y / 256 ^ i % 256) :
+      (List.range n).foldr (fun i acc => f i + acc * 256) 0 = y % 256 ^ n := by
+    induction n generalizing f y with
+    | zero => simp [Nat.mod_one]
+    | succ n ih =>
+      rw [List.range_succ_eq_map, List.foldr_cons, List.foldr_map, ih _ (y / 256) (fun i hi => by simp [h (i + 1) (by omega), Nat.div_div_eq_div_mul, Nat.pow_succ']),
+        h 0 (by omega), Nat.pow_succ', Nat.mod_mul]
+      simp [Nat.mul_comm]
+  unfold Mem.load
+  rw [bytes _ value.toNat]
   · apply BitVec.eq_of_toNat_eq
-    simp
+    simp only [BitVec.toNat_ofNat, BitVec.toNat_setWidth]
+    apply Nat.mod_mod_of_dvd
+    rw [show (256 : Nat) = 2 ^ 8 from rfl, ← Nat.pow_mul]
+    exact Nat.pow_dvd_pow 2 (by omega)
   · intro i hi
-    have hi' : i < 2 ^ 64 := by omega
-    unfold Mem.store
-    rw [Mem.cell_write, show ptr.2 + BitVec.ofNat 64 i - ptr.2 = BitVec.ofNat 64 i by bv_omega, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hi', ite_eq_left ⟨rfl, halloc, by omega⟩]
-    congr 1
-    apply BitVec.eq_of_toNat_eq
+    have hoffset : ptr.2 + BitVec.ofNat 64 i - ptr.2 = BitVec.ofNat 64 i := by bv_omega
+    rw [Mem.store, Mem.cell_write, hoffset, BitVec.toNat_ofNat, Nat.mod_eq_of_lt (show i < 2 ^ 64 by omega), ite_eq_left ⟨rfl, halloc, by omega⟩]
     simp [Nat.shiftRight_eq_div_pow, Nat.pow_mul]
 
 def LLVM.ctpop (x : BitVec w) : BitVec w :=
