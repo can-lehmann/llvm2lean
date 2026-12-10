@@ -169,9 +169,9 @@ private:
 
   void lower_return_type(std::ostream& stream, llvm::Type* type) {
     if (type->isVoidTy()) {
-      stream << "Mem";
+      stream << "Option Mem";
     } else {
-      stream << "(Mem × ";
+      stream << "Option (Mem × ";
       lower_type(stream, type);
       stream << ")";
     }
@@ -380,23 +380,22 @@ private:
         throw std::runtime_error("Unsupported call target");
       }
       if (call->getType()->isVoidTy()) {
-        stream << "let mem := (";
+        stream << "let mem ← ";
       } else {
-        stream << "let (mem, " << _names[inst] << ") := (";
+        stream << "let (mem, " << _names[inst] << ") ← ";
       }
       stream << callee->getName().str() << " mem";
       for (llvm::Value* arg : call->args()) {
         stream << " ";
         lower_value(stream, arg);
       }
-      stream << ")";
     } else if (llvm::ReturnInst* ret = llvm::dyn_cast<llvm::ReturnInst>(inst)) {
       if (llvm::Value* value = ret->getReturnValue()) {
-        stream << "(mem, ";
+        stream << "return (mem, ";
         lower_value(stream, value);
         stream << ")";
       } else {
-        stream << "mem";
+        stream << "return mem";
       }
     } else {
       std::ostringstream message;
@@ -428,7 +427,7 @@ public:
 
     compute_live_in(function);
 
-    _stream << "partial def " << function.getName().str() << " (mem : Mem)";
+    _stream << "def " << function.getName().str() << " (mem : Mem)";
     for (llvm::Argument& arg : function.args()) {
       _stream << " (" << _names[&arg] << " : ";
       lower_type(_stream, arg.getType());
@@ -438,6 +437,7 @@ public:
     lower_return_type(_stream, function.getReturnType());
     _stream << " :=\n";
     _stream << "  " << _names[&function.getEntryBlock()] << " mem\n";
+    _stream << "partial_fixpoint\n";
     _stream << "where\n";
     for (llvm::BasicBlock& block : function) {
       _stream << "  " << _names[&block] << " (mem : Mem)";
@@ -453,10 +453,11 @@ public:
       }
       _stream << " : ";
       lower_return_type(_stream, function.getReturnType());
-      _stream << " :=\n";
+      _stream << " := do\n";
       for (llvm::Instruction& inst : block) {
         lower_inst(_stream, &inst);
       }
+      _stream << "  partial_fixpoint\n";
     }
   }
 };
@@ -481,10 +482,15 @@ int main(int argc, char** argv) {
   }
 
   LeanLowering lowering(out, *module);
-  for (llvm::Function& function : *module) {
-    if (!function.isDeclaration()) {
+  auto definitions = llvm::make_filter_range(*module, [](const llvm::Function& function) {
+    return !function.isDeclaration();
+  });
+  if (!definitions.empty()) {
+    out << "mutual\n";
+    for (llvm::Function& function : definitions) {
       lowering.lower(function);
     }
+    out << "end\n";
   }
 
   return 0;
