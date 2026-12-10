@@ -62,8 +62,12 @@ def Ptr.null : Ptr := (0, 0)
 structure Mem where
   regions : Nat → Unit ⊕ (BitVec 64 → BitVec 8 ⊕ Ptr)
   next : Nat
+  addrs : Nat → BitVec 64
 
-instance : Inhabited Mem := ⟨⟨fun _ => Sum.inl (), 1⟩⟩
+instance : Inhabited Mem := ⟨⟨fun _ => Sum.inl (), 1, fun id => BitVec.ofNat 64 (id * 2 ^ 32)⟩⟩
+
+def Mem.addr (mem : Mem) (ptr : Ptr) : BitVec 64 :=
+  mem.addrs ptr.1 + ptr.2
 
 def Mem.cell (mem : Mem) (ptr : Ptr) : BitVec 8 ⊕ Ptr :=
   (mem.regions ptr.1).elim (fun _ => Sum.inl 0) (fun region => region ptr.2)
@@ -88,7 +92,7 @@ def Mem.storePtr (mem : Mem) (ptr : Ptr) (value : Ptr) : Mem :=
   mem.write ptr 8 (fun _ => Sum.inr value)
 
 def Mem.malloc (mem : Mem) (_size : BitVec 64) : Mem × Ptr :=
-  ({ regions := fun id => if id = mem.next then Sum.inr (fun _ => Sum.inl 0) else mem.regions id, next := mem.next + 1 }, (mem.next, 0))
+  ({ mem with regions := fun id => if id = mem.next then Sum.inr (fun _ => Sum.inl 0) else mem.regions id, next := mem.next + 1 }, (mem.next, 0))
 
 def Mem.free (mem : Mem) (ptr : Ptr) : Mem :=
   { mem with regions := fun id => if id = ptr.1 then Sum.inl () else mem.regions id }
@@ -236,6 +240,10 @@ private:
       stream << "(BitVec.ofBool ";
       lower_value(stream, value);
       stream << ")";
+    } else if (value->getType()->isPointerTy()) {
+      stream << "(Mem.addr mem ";
+      lower_value(stream, value);
+      stream << ")";
     } else {
       lower_value(stream, value);
     }
@@ -250,6 +258,8 @@ private:
     switch (opcode) {
       case llvm::Instruction::Trunc:
       case llvm::Instruction::ZExt:
+      case llvm::Instruction::PtrToInt:
+      case llvm::Instruction::PtrToAddr:
         resize = "BitVec.setWidth";
         break;
       case llvm::Instruction::SExt:
@@ -258,12 +268,12 @@ private:
       default:
         throw std::runtime_error(std::string("Unsupported cast: ") + llvm::Instruction::getOpcodeName(opcode));
     }
-    if (!type->isIntegerTy() || !operand->getType()->isIntegerTy()) {
+    if (!type->isIntegerTy() || operand->getType()->isVectorTy()) {
       throw std::runtime_error("Unsupported cast type");
     }
-    if (opcode == llvm::Instruction::Trunc && type->isIntegerTy(1)) {
+    if (type->isIntegerTy(1)) {
       stream << "(BitVec.getLsbD ";
-      lower_value(stream, operand);
+      lower_value_as_bitvec(stream, operand);
       stream << " 0)";
     } else {
       stream << "(" << resize << " " << type->getIntegerBitWidth() << " ";
@@ -455,8 +465,8 @@ private:
           break;
 
       switch (icmp->getPredicate()) {
-        simple_icmp(ICMP_EQ, "BEq.beq", false, lower_value)
-        simple_icmp(ICMP_NE, "bne", false, lower_value)
+        simple_icmp(ICMP_EQ, "BEq.beq", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_NE, "bne", false, lower_value_as_bitvec)
         simple_icmp(ICMP_ULT, "BitVec.ult", false, lower_value_as_bitvec)
         simple_icmp(ICMP_ULE, "BitVec.ule", false, lower_value_as_bitvec)
         simple_icmp(ICMP_UGT, "BitVec.ult", true, lower_value_as_bitvec)
