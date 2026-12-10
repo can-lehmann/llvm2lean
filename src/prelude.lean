@@ -59,6 +59,32 @@ theorem Mem.cell_write (mem : Mem) (ptr target : Ptr) (size : Nat) (cell : Nat �
   unfold Mem.cell Mem.write
   by_cases h : target.1 = ptr.1 <;> cases hr : mem.regions target.1 <;> simp_all
 
+theorem Mem.regions_write_ne (mem : Mem) (ptr : Ptr) (size : Nat) (cell : Nat → BitVec 8 ⊕ Ptr) (id : Nat)
+    (h : id ≠ ptr.1) :
+    (mem.write ptr size cell).regions id = mem.regions id := by
+  simp [Mem.write, h]
+
+theorem Mem.isRight_regions_write (mem : Mem) (ptr : Ptr) (size : Nat) (cell : Nat → BitVec 8 ⊕ Ptr) (id : Nat)
+    (h : (mem.regions id).isRight) :
+    ((mem.write ptr size cell).regions id).isRight := by
+  unfold Mem.write
+  by_cases hid : id = ptr.1 <;> cases hr : mem.regions id <;> simp_all
+
+theorem Mem.next_write (mem : Mem) (ptr : Ptr) (size : Nat) (cell : Nat → BitVec 8 ⊕ Ptr) :
+    (mem.write ptr size cell).next = mem.next := rfl
+
+theorem Mem.regions_store_ne (mem : Mem) (ptr : Ptr) (value : BitVec w) (id : Nat) (h : id ≠ ptr.1) :
+    (mem.store ptr value).regions id = mem.regions id :=
+  Mem.regions_write_ne _ _ _ _ _ h
+
+theorem Mem.isRight_regions_store (mem : Mem) (ptr : Ptr) (value : BitVec w) (id : Nat)
+    (h : (mem.regions id).isRight) :
+    ((mem.store ptr value).regions id).isRight :=
+  Mem.isRight_regions_write _ _ _ _ _ h
+
+theorem Mem.next_store (mem : Mem) (ptr : Ptr) (value : BitVec w) :
+    (mem.store ptr value).next = mem.next := rfl
+
 theorem Mem.load_congr {mem mem' : Mem} {ptr : Ptr} {w : Nat}
     (h : ∀ i < (w + 7) / 8, mem.cell (ptr.1, ptr.2 + BitVec.ofNat 64 i) = mem'.cell (ptr.1, ptr.2 + BitVec.ofNat 64 i)) :
     mem.load ptr w = mem'.load ptr w := by
