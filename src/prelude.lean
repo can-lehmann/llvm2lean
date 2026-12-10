@@ -2,15 +2,16 @@ abbrev Ptr := Nat × BitVec 64
 
 def Ptr.null : Ptr := (0, 0)
 
+opaque Ptr.addrs : Nat → BitVec 64
+
+def Ptr.addr (ptr : Ptr) : BitVec 64 :=
+  if ptr.1 = 0 then ptr.2 else Ptr.addrs ptr.1 + ptr.2
+
 structure Mem where
   regions : Nat → Unit ⊕ (BitVec 64 → BitVec 8 ⊕ Ptr)
   next : Nat
-  addrs : Nat → BitVec 64
 
-instance : Inhabited Mem := ⟨⟨fun _ => Sum.inl (), 1, fun id => BitVec.ofNat 64 (id * 2 ^ 32)⟩⟩
-
-def Mem.addr (mem : Mem) (ptr : Ptr) : BitVec 64 :=
-  mem.addrs ptr.1 + ptr.2
+instance : Inhabited Mem := ⟨⟨fun _ => Sum.inl (), 1⟩⟩
 
 def Mem.cell (mem : Mem) (ptr : Ptr) : BitVec 8 ⊕ Ptr :=
   (mem.regions ptr.1).elim (fun _ => Sum.inl 0) (fun region => region ptr.2)
@@ -35,7 +36,7 @@ def Mem.storePtr (mem : Mem) (ptr : Ptr) (value : Ptr) : Mem :=
   mem.write ptr 8 (fun _ => Sum.inr value)
 
 def Mem.malloc (mem : Mem) (_size : BitVec 64) : Mem × Ptr :=
-  ({ mem with regions := fun id => if id = mem.next then Sum.inr (fun _ => Sum.inl 0) else mem.regions id, next := mem.next + 1 }, (mem.next, 0))
+  ({ regions := fun id => if id = mem.next then Sum.inr (fun _ => Sum.inl 0) else mem.regions id, next := mem.next + 1 }, (mem.next, 0))
 
 def Mem.free (mem : Mem) (ptr : Ptr) : Mem :=
   { mem with regions := fun id => if id = ptr.1 then Sum.inl () else mem.regions id }

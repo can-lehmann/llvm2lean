@@ -232,7 +232,7 @@ private:
       lower_value(stream, value);
       stream << ")";
     } else if (value->getType()->isPointerTy()) {
-      stream << "(Mem.addr mem ";
+      stream << "(Ptr.addr ";
       lower_value(stream, value);
       stream << ")";
     } else {
