@@ -59,6 +59,21 @@ static const char lean_prelude[] = {
 #embed "prelude.lean" suffix(, 0)
 };
 
+class UnsupportedError: public std::exception {
+private:
+  std::string _message;
+public:
+  template <class T>
+  UnsupportedError(const char* kind, T& object): _message(std::string("Unsupported ") + kind + ": ") {
+    llvm::raw_string_ostream stream(_message);
+    object.print(stream);
+  }
+
+  const char* what() const noexcept override {
+    return _message.c_str();
+  }
+};
+
 class LeanLowering {
 private:
   std::ostream& _stream;
@@ -119,6 +134,21 @@ private:
     }
   }
 
+  static std::string lean_name(llvm::Function& function) {
+    return "«" + function.getName().str() + "»";
+  }
+
+  void lower_path(std::ostream& stream, llvm::ArrayRef<unsigned> indices, const char* separator) {
+    for (unsigned index : indices) {
+      for (unsigned it = 0; it < index; it++) {
+        stream << separator << "2";
+        separator = ".";
+      }
+      stream << separator << "1";
+      separator = ".";
+    }
+  }
+
   void lower_type(std::ostream& stream, llvm::Type* type) {
     if (type->isIntegerTy(1)) {
       stream << "Bool";
@@ -128,8 +158,15 @@ private:
       stream << "Ptr";
     } else if (type->isVoidTy()) {
       stream << "Unit";
+    } else if (llvm::StructType* struct_type = llvm::dyn_cast<llvm::StructType>(type)) {
+      stream << "(";
+      for (llvm::Type* element : struct_type->elements()) {
+        lower_type(stream, element);
+        stream << " × ";
+      }
+      stream << "Unit)";
     } else {
-      assert(false && "Unsupported type");
+      throw UnsupportedError("type", *type);
     }
   }
 
@@ -169,12 +206,23 @@ private:
       stream << ")";
     } else if (llvm::isa<llvm::ConstantPointerNull>(value)) {
       stream << "Ptr.null";
+    } else if (llvm::isa<llvm::UndefValue>(value) || llvm::isa<llvm::ConstantAggregateZero>(value)) {
+      stream << "(default : ";
+      lower_type(stream, value->getType());
+      stream << ")";
+    } else if (llvm::ConstantStruct* constant_struct = llvm::dyn_cast<llvm::ConstantStruct>(value)) {
+      stream << "(";
+      for (llvm::Value* element : constant_struct->operands()) {
+        lower_value(stream, element);
+        stream << ", ";
+      }
+      stream << "())";
     } else if (llvm::GEPOperator* gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
       lower_gep(stream, gep);
     } else if (llvm::ConstantExpr* expr = llvm::dyn_cast<llvm::ConstantExpr>(value); expr && expr->isCast()) {
       lower_cast(stream, expr->getOpcode(), expr->getOperand(0), expr->getType());
     } else {
-      assert(false && "Unsupported value");
+      throw UnsupportedError("value", *value);
     }
   }
 
@@ -290,6 +338,8 @@ private:
       integer_intrinsic(umax, "LLVM.umax", 2)
       integer_intrinsic(smin, "LLVM.smin", 2)
       integer_intrinsic(smax, "LLVM.smax", 2)
+      integer_intrinsic(uadd_with_overflow, "LLVM.uaddWithOverflow", 2)
+      integer_intrinsic(umul_with_overflow, "LLVM.umulWithOverflow", 2)
 
       #undef integer_intrinsic
 
@@ -377,7 +427,7 @@ private:
         shift_binop(LShr, "BitVec.ushiftRight")
         shift_binop(AShr, "BitVec.sshiftRight")
         default:
-          assert(false && "Unsupported binary operator");
+          throw UnsupportedError("binary operator", *binop);
       }
 
       #undef simple_binop
@@ -413,7 +463,7 @@ private:
         simple_icmp(ICMP_SGT, "BitVec.slt", true, lower_value_as_bitvec)
         simple_icmp(ICMP_SGE, "BitVec.sle", true, lower_value_as_bitvec)
         default:
-          assert(false && "Unsupported icmp predicate");
+          throw UnsupportedError("icmp predicate", *icmp);
       }
 
       #undef simple_icmp
@@ -449,6 +499,18 @@ private:
       stream << " else ";
       lower_value(stream, select->getFalseValue());
       stream << ")";
+    } else if (llvm::ExtractValueInst* extract = llvm::dyn_cast<llvm::ExtractValueInst>(inst)) {
+      stream << "let " << _names[inst] << " := ";
+      lower_value(stream, extract->getAggregateOperand());
+      lower_path(stream, extract->getIndices(), ".");
+    } else if (llvm::InsertValueInst* insert = llvm::dyn_cast<llvm::InsertValueInst>(inst)) {
+      stream << "let " << _names[inst] << " := { ";
+      lower_value(stream, insert->getAggregateOperand());
+      stream << " with ";
+      lower_path(stream, insert->getIndices(), "");
+      stream << " := ";
+      lower_value(stream, insert->getInsertedValueOperand());
+      stream << " }";
     } else if (llvm::CastInst* cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
       stream << "let " << _names[inst] << " := ";
       lower_cast(stream, cast->getOpcode(), cast->getOperand(0), cast->getType());
@@ -527,7 +589,7 @@ private:
       } else {
         stream << "let (mem, " << _names[inst] << ") ← ";
       }
-      stream << callee->getName().str() << " mem";
+      stream << lean_name(*callee) << " mem";
       for (llvm::Value* arg : call->args()) {
         stream << " ";
         lower_value(stream, arg);
@@ -570,7 +632,7 @@ public:
 
     compute_live_in(function);
 
-    _stream << "def " << function.getName().str() << " (mem : Mem)";
+    _stream << "def " << lean_name(function) << " (mem : Mem)";
     for (llvm::Argument& arg : function.args()) {
       _stream << " (" << _names[&arg] << " : ";
       lower_type(_stream, arg.getType());
