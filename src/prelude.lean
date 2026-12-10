@@ -79,6 +79,11 @@ theorem Mem.load_write_of_disjoint (mem : Mem) (ptr target : Ptr) (size : Nat) (
   intro hc
   exact absurd hc.2.2 (Nat.not_lt.mpr (h i hi hc.1))
 
+theorem Mem.load_store_of_disjoint (mem : Mem) (ptr target : Ptr) (value : BitVec w) (w' : Nat)
+    (h : ∀ i < (w' + 7) / 8, target.1 = ptr.1 → (w + 7) / 8 ≤ (target.2 + BitVec.ofNat 64 i - ptr.2).toNat) :
+    (mem.store ptr value).load target w' = mem.load target w' :=
+  Mem.load_write_of_disjoint _ _ _ _ _ _ h
+
 theorem Mem.load_store (mem : Mem) (ptr : Ptr) (value : BitVec w) (w' : Nat)
     (halloc : (mem.regions ptr.1).isRight) (hw : (w' + 7) / 8 ≤ (w + 7) / 8) (hsize : (w' + 7) / 8 ≤ 2 ^ 64) :
     (mem.store ptr value).load ptr w' = value.setWidth w' := by
