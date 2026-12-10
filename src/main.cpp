@@ -172,9 +172,9 @@ private:
 
   void lower_return_type(std::ostream& stream, llvm::Type* type) {
     if (type->isVoidTy()) {
-      stream << "Option Mem";
+      stream << "LLVM.M Mem";
     } else {
-      stream << "Option (Mem × ";
+      stream << "LLVM.M (Mem × ";
       lower_type(stream, type);
       stream << ")";
     }
@@ -315,7 +315,7 @@ private:
         stream << "let " << _names[call] << " := Ptr.null";
         return;
       case llvm::Intrinsic::trap:
-        stream << "let _ ← (none : Option Unit)";
+        stream << "throw LLVM.Error.trap";
         return;
       case llvm::Intrinsic::memcpy:
         function = "Mem.memcpy";
@@ -496,7 +496,7 @@ private:
       }
       lower_block_call(stream, sw->getParent(), sw->getDefaultDest());
     } else if (llvm::isa<llvm::UnreachableInst>(inst)) {
-      stream << "none";
+      stream << "throw LLVM.Error.undefined";
     } else if (llvm::SelectInst* select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
       stream << "let " << _names[inst] << " := (if ";
       lower_value(stream, select->getCondition());
