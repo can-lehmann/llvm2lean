@@ -23,6 +23,12 @@ structure Mem where
 
 instance : Inhabited Mem := ⟨⟨fun _ => Sum.inl (), 1, fun _ => 0, 0⟩⟩
 
+def LLVM.Correct (function : Mem → LLVM.M α) : Prop :=
+  ∀ mem, match (function mem).run with
+    | some (.ok _) => True
+    | some (.error .assumption) => True
+    | _ => False
+
 def Mem.cell (mem : Mem) (ptr : Ptr) : BitVec 8 ⊕ Ptr :=
   (mem.regions ptr.1).elim (fun _ => Sum.inl 0) (fun region => region ptr.2)
 
