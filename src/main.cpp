@@ -28,7 +28,9 @@
 #include <llvm/IR/GetElementPtrTypeIterator.h>
 #include <llvm/IR/Instructions.h>
 #include <llvm/IR/InstIterator.h>
+#include <llvm/IR/IntrinsicInst.h>
 #include <llvm/IR/ModuleSlotTracker.h>
+#include <llvm/IR/Operator.h>
 #include <llvm/IRReader/IRReader.h>
 #include <llvm/Support/CommandLine.h>
 #include <llvm/Support/FileSystem.h>
@@ -91,7 +93,41 @@ def Mem.malloc (mem : Mem) (_size : BitVec 64) : Mem × Ptr :=
 def Mem.free (mem : Mem) (ptr : Ptr) : Mem :=
   { mem with regions := fun id => if id = ptr.1 then Sum.inl () else mem.regions id }
 
+def Mem.memmove (mem : Mem) (dst src : Ptr) (size : BitVec w) : Mem :=
+  mem.write dst size.toNat (fun i => mem.cell (src.1, src.2 + BitVec.ofNat 64 i))
+
+def Mem.memcpy (mem : Mem) (dst src : Ptr) (size : BitVec w) : Mem :=
+  mem.memmove dst src size
+
+def Mem.memset (mem : Mem) (dst : Ptr) (value : BitVec 8) (size : BitVec w) : Mem :=
+  mem.write dst size.toNat (fun _ => Sum.inl value)
+
+def LLVM.ctpop (x : BitVec w) : BitVec w :=
+  BitVec.ofNat w ((List.range w).countP (fun i => x.getLsbD i))
+
+def LLVM.umin (x y : BitVec w) : BitVec w := if x.ult y then x else y
+def LLVM.umax (x y : BitVec w) : BitVec w := if x.ult y then y else x
+def LLVM.smin (x y : BitVec w) : BitVec w := if x.slt y then x else y
+def LLVM.smax (x y : BitVec w) : BitVec w := if x.slt y then y else x
+def LLVM.uaddWithOverflow (x y : BitVec w) : BitVec w × Bool × Unit := (x + y, BitVec.uaddOverflow x y, ())
+def LLVM.umulWithOverflow (x y : BitVec w) : BitVec w × Bool × Unit := (x * y, BitVec.umulOverflow x y, ())
+
 )";
+
+class UnsupportedError: public std::exception {
+private:
+  std::string _message;
+public:
+  template <class T>
+  UnsupportedError(const char* kind, T& object): _message(std::string("Unsupported ") + kind + ": ") {
+    llvm::raw_string_ostream stream(_message);
+    object.print(stream);
+  }
+
+  const char* what() const noexcept override {
+    return _message.c_str();
+  }
+};
 
 class LeanLowering {
 private:
@@ -153,34 +189,19 @@ private:
     }
   }
 
-  std::vector<llvm::BasicBlock*> successors(llvm::Function& function, llvm::BasicBlock* block) {
-    std::vector<llvm::BasicBlock*> result(llvm::succ_begin(block), llvm::succ_end(block));
-    for (llvm::Instruction& inst : *block) {
-      if (llvm::CallInst* call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
-        if (call->getCalledFunction() == &function) {
-          result.push_back(&function.getEntryBlock());
-        }
-      }
-    }
-    return result;
+  static std::string lean_name(llvm::Function& function) {
+    return "«" + function.getName().str() + "»";
   }
 
-  bool reaches(llvm::Function& function, llvm::BasicBlock* from, llvm::BasicBlock* to) {
-    std::set<llvm::BasicBlock*> visited;
-    std::vector<llvm::BasicBlock*> stack = successors(function, from);
-    while (!stack.empty()) {
-      llvm::BasicBlock* block = stack.back();
-      stack.pop_back();
-      if (block == to) {
-        return true;
+  void lower_path(std::ostream& stream, llvm::ArrayRef<unsigned> indices, const char* separator) {
+    for (unsigned index : indices) {
+      for (unsigned it = 0; it < index; it++) {
+        stream << separator << "2";
+        separator = ".";
       }
-      if (visited.insert(block).second) {
-        for (llvm::BasicBlock* succ : successors(function, block)) {
-          stack.push_back(succ);
-        }
-      }
+      stream << separator << "1";
+      separator = ".";
     }
-    return false;
   }
 
   void lower_type(std::ostream& stream, llvm::Type* type) {
@@ -192,18 +213,25 @@ private:
       stream << "Ptr";
     } else if (type->isVoidTy()) {
       stream << "Unit";
+    } else if (llvm::StructType* struct_type = llvm::dyn_cast<llvm::StructType>(type)) {
+      stream << "(";
+      for (llvm::Type* element : struct_type->elements()) {
+        lower_type(stream, element);
+        stream << " × ";
+      }
+      stream << "Unit)";
     } else {
-      assert(false && "Unsupported type");
+      throw UnsupportedError("type", *type);
     }
   }
 
   void lower_return_type(std::ostream& stream, llvm::Type* type) {
     if (type->isVoidTy()) {
-      stream << "(Option Mem)";
+      stream << "Option Mem";
     } else {
-      stream << "(Option (Mem × ";
+      stream << "Option (Mem × ";
       lower_type(stream, type);
-      stream << "))";
+      stream << ")";
     }
   }
 
@@ -213,7 +241,7 @@ private:
       lower_value(stream, index);
     } else {
       stream << "(BitVec.signExtend 64 ";
-      lower_value(stream, index);
+      lower_value_as_bitvec(stream, index);
       stream << ")";
     }
   }
@@ -233,9 +261,81 @@ private:
       stream << ")";
     } else if (llvm::isa<llvm::ConstantPointerNull>(value)) {
       stream << "Ptr.null";
+    } else if (llvm::isa<llvm::UndefValue>(value) || llvm::isa<llvm::ConstantAggregateZero>(value)) {
+      stream << "(default : ";
+      lower_type(stream, value->getType());
+      stream << ")";
+    } else if (llvm::ConstantStruct* constant_struct = llvm::dyn_cast<llvm::ConstantStruct>(value)) {
+      stream << "(";
+      for (llvm::Value* element : constant_struct->operands()) {
+        lower_value(stream, element);
+        stream << ", ";
+      }
+      stream << "())";
+    } else if (llvm::GEPOperator* gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
+      lower_gep(stream, gep);
+    } else if (llvm::ConstantExpr* expr = llvm::dyn_cast<llvm::ConstantExpr>(value); expr && expr->isCast()) {
+      lower_cast(stream, expr->getOpcode(), expr->getOperand(0), expr->getType());
     } else {
-      assert(false && "Unsupported value");
+      throw UnsupportedError("value", *value);
     }
+  }
+
+  void lower_value_as_bitvec(std::ostream& stream, llvm::Value* value) {
+    if (value->getType()->isIntegerTy(1)) {
+      stream << "(BitVec.ofBool ";
+      lower_value(stream, value);
+      stream << ")";
+    } else {
+      lower_value(stream, value);
+    }
+  }
+
+  void lower_cast(std::ostream& stream, unsigned opcode, llvm::Value* operand, llvm::Type* type) {
+    if (opcode == llvm::Instruction::BitCast && operand->getType() == type) {
+      lower_value(stream, operand);
+      return;
+    }
+    const char* resize;
+    switch (opcode) {
+      case llvm::Instruction::Trunc:
+      case llvm::Instruction::ZExt:
+        resize = "BitVec.setWidth";
+        break;
+      case llvm::Instruction::SExt:
+        resize = "BitVec.signExtend";
+        break;
+      default:
+        throw std::runtime_error(std::string("Unsupported cast: ") + llvm::Instruction::getOpcodeName(opcode));
+    }
+    if (!type->isIntegerTy() || !operand->getType()->isIntegerTy()) {
+      throw std::runtime_error("Unsupported cast type");
+    }
+    if (opcode == llvm::Instruction::Trunc && type->isIntegerTy(1)) {
+      stream << "(BitVec.getLsbD ";
+      lower_value(stream, operand);
+      stream << " 0)";
+    } else {
+      stream << "(" << resize << " " << type->getIntegerBitWidth() << " ";
+      lower_value_as_bitvec(stream, operand);
+      stream << ")";
+    }
+  }
+
+  void lower_gep(std::ostream& stream, llvm::GEPOperator* gep) {
+    stream << "(let base := ";
+    lower_value(stream, gep->getPointerOperand());
+    stream << "; (base.1, base.2";
+    for (llvm::gep_type_iterator it = llvm::gep_type_begin(gep); it != llvm::gep_type_end(gep); ++it) {
+      if (llvm::StructType* struct_type = it.getStructTypeOrNull()) {
+        unsigned field = llvm::cast<llvm::ConstantInt>(it.getOperand())->getZExtValue();
+        stream << " + (" << _data_layout.getStructLayout(struct_type)->getElementOffset(field).getFixedValue() << " : (BitVec 64))";
+      } else {
+        stream << " + (" << it.getSequentialElementStride(_data_layout).getFixedValue() << " : (BitVec 64)) * ";
+        lower_index(stream, it.getOperand());
+      }
+    }
+    stream << "))";
   }
 
   void lower_block_call(std::ostream& stream, llvm::BasicBlock* from, llvm::BasicBlock* to) {
@@ -250,11 +350,81 @@ private:
     stream << ")";
   }
 
+  void lower_intrinsic(std::ostream& stream, llvm::IntrinsicInst* call) {
+    const char* function;
+    unsigned operand_count;
+    switch (call->getIntrinsicID()) {
+      case llvm::Intrinsic::lifetime_start:
+      case llvm::Intrinsic::lifetime_end:
+      case llvm::Intrinsic::assume:
+      case llvm::Intrinsic::experimental_noalias_scope_decl:
+      case llvm::Intrinsic::invariant_end:
+        return;
+      case llvm::Intrinsic::invariant_start:
+        stream << "let " << _names[call] << " := Ptr.null";
+        return;
+      case llvm::Intrinsic::trap:
+        stream << "let _ ← (none : Option Unit)";
+        return;
+      case llvm::Intrinsic::memcpy:
+        function = "Mem.memcpy";
+        operand_count = 3;
+        break;
+      case llvm::Intrinsic::memmove:
+        function = "Mem.memmove";
+        operand_count = 3;
+        break;
+      case llvm::Intrinsic::memset:
+        function = "Mem.memset";
+        operand_count = 3;
+        break;
+
+      #define integer_intrinsic(ID, name, count) \
+        case llvm::Intrinsic::ID: \
+          function = name; \
+          operand_count = count; \
+          break;
+
+      integer_intrinsic(ctpop, "LLVM.ctpop", 1)
+      integer_intrinsic(cttz, "BitVec.ctz", 1)
+      integer_intrinsic(ctlz, "BitVec.clz", 1)
+      integer_intrinsic(abs, "BitVec.abs", 1)
+      integer_intrinsic(umin, "LLVM.umin", 2)
+      integer_intrinsic(umax, "LLVM.umax", 2)
+      integer_intrinsic(smin, "LLVM.smin", 2)
+      integer_intrinsic(smax, "LLVM.smax", 2)
+      integer_intrinsic(uadd_with_overflow, "LLVM.uaddWithOverflow", 2)
+      integer_intrinsic(umul_with_overflow, "LLVM.umulWithOverflow", 2)
+
+      #undef integer_intrinsic
+
+      default:
+        throw std::runtime_error("Unsupported intrinsic: " + call->getCalledFunction()->getName().str());
+    }
+
+    llvm::Type* result = call->getType();
+    if (result->isVectorTy() || call->getArgOperand(0)->getType()->isVectorTy()) {
+      throw std::runtime_error("Unsupported vector intrinsic");
+    }
+    if (result->isVoidTy()) {
+      stream << "let mem := (" << function << " mem";
+    } else {
+      stream << "let " << _names[call] << " := (" << function;
+    }
+    for (unsigned index = 0; index < operand_count; ++index) {
+      stream << " ";
+      lower_value_as_bitvec(stream, call->getArgOperand(index));
+    }
+    stream << ")";
+    if (result->isIntegerTy(1)) {
+      stream << ".getLsbD 0";
+    }
+  }
+
   void lower_inst(std::ostream& stream, llvm::Instruction* inst) {
     if (llvm::isa<llvm::PHINode>(inst)) {
       return;
     }
-
     stream << "    ";
     if (llvm::BinaryOperator* binop = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
       stream << "let " << _names[inst] << " := ";
@@ -282,45 +452,73 @@ private:
           stream << ")"; \
           break;
 
+      #define shift_binop(Kind, function) \
+        case llvm::Instruction::Kind: \
+          if (is_bool) { \
+            stream << "("; \
+          } \
+          stream << "(" function " "; \
+          lower_value_as_bitvec(stream, binop->getOperand(0)); \
+          stream << " (BitVec.toNat "; \
+          lower_value_as_bitvec(stream, binop->getOperand(1)); \
+          stream << "))"; \
+          if (is_bool) { \
+            stream << ".getLsbD 0)"; \
+          } \
+          break;
+
       switch (binop->getOpcode()) {
         simple_binop(Add, "+", "^^")
         simple_binop(Sub, "-", "^^")
         simple_binop(Mul, "*", "&&")
+        simple_binop(And, "&&&", "&&")
+        simple_binop(Or, "|||", "||")
+        simple_binop(Xor, "^^^", "^^")
         function_binop(UDiv, "BitVec.udiv")
         function_binop(SDiv, "BitVec.sdiv")
         function_binop(URem, "BitVec.umod")
         function_binop(SRem, "BitVec.srem")
+        shift_binop(Shl, "BitVec.shiftLeft")
+        shift_binop(LShr, "BitVec.ushiftRight")
+        shift_binop(AShr, "BitVec.sshiftRight")
         default:
-          assert(false && "Unsupported binary operator");
+          throw UnsupportedError("binary operator", *binop);
       }
 
       #undef simple_binop
       #undef function_binop
+      #undef shift_binop
     } else if (llvm::ICmpInst* icmp = llvm::dyn_cast<llvm::ICmpInst>(inst)) {
       stream << "let " << _names[inst] << " := ";
 
-      #define simple_icmp(Pred, op, swap) \
+      llvm::Value* lhs = icmp->getOperand(0);
+      llvm::Value* rhs = icmp->getOperand(1);
+
+      #define simple_icmp(Pred, op, reverse_operands, lower) \
         case llvm::CmpInst::Pred: \
+          if (reverse_operands) { \
+            std::swap(lhs, rhs); \
+          } \
           stream << "(" op " "; \
-          lower_value(stream, icmp->getOperand(swap ? 1 : 0)); \
+          lower(stream, lhs); \
           stream << " "; \
-          lower_value(stream, icmp->getOperand(swap ? 0 : 1)); \
+          lower(stream, rhs); \
           stream << ")"; \
           break;
 
       switch (icmp->getPredicate()) {
-        simple_icmp(ICMP_EQ, "BEq.beq", false)
-        simple_icmp(ICMP_NE, "bne", false)
-        simple_icmp(ICMP_ULT, "BitVec.ult", false)
-        simple_icmp(ICMP_ULE, "BitVec.ule", false)
-        simple_icmp(ICMP_UGT, "BitVec.ult", true)
-        simple_icmp(ICMP_UGE, "BitVec.ule", true)
-        simple_icmp(ICMP_SLT, "BitVec.slt", false)
-        simple_icmp(ICMP_SLE, "BitVec.sle", false)
-        simple_icmp(ICMP_SGT, "BitVec.slt", true)
-        simple_icmp(ICMP_SGE, "BitVec.sle", true)
+        simple_icmp(ICMP_EQ, "BEq.beq", false, lower_value)
+        simple_icmp(ICMP_NE, "bne", false, lower_value)
+        simple_icmp(ICMP_ULT, "BitVec.ult", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_ULE, "BitVec.ule", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_UGT, "BitVec.ult", true, lower_value_as_bitvec)
+        simple_icmp(ICMP_UGE, "BitVec.ule", true, lower_value_as_bitvec)
+        simple_icmp(ICMP_SLT, "BitVec.slt", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_SLE, "BitVec.sle", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_SGT, "BitVec.slt", true, lower_value_as_bitvec)
+        simple_icmp(ICMP_SGE, "BitVec.sle", true, lower_value_as_bitvec)
         default:
-          assert(false && "Unsupported icmp predicate");
+          throw UnsupportedError("icmp predicate", *icmp);
       }
 
       #undef simple_icmp
@@ -335,6 +533,55 @@ private:
       } else {
         lower_block_call(stream, br->getParent(), br->getSuccessor(0));
       }
+    } else if (llvm::SwitchInst* sw = llvm::dyn_cast<llvm::SwitchInst>(inst)) {
+      for (llvm::SwitchInst::CaseHandle handle : sw->cases()) {
+        stream << "if (BEq.beq ";
+        lower_value(stream, sw->getCondition());
+        stream << " ";
+        lower_value(stream, handle.getCaseValue());
+        stream << ") then ";
+        lower_block_call(stream, sw->getParent(), handle.getCaseSuccessor());
+        stream << " else ";
+      }
+      lower_block_call(stream, sw->getParent(), sw->getDefaultDest());
+    } else if (llvm::isa<llvm::UnreachableInst>(inst)) {
+      stream << "none";
+    } else if (llvm::SelectInst* select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
+      stream << "let " << _names[inst] << " := (if ";
+      lower_value(stream, select->getCondition());
+      stream << " then ";
+      lower_value(stream, select->getTrueValue());
+      stream << " else ";
+      lower_value(stream, select->getFalseValue());
+      stream << ")";
+    } else if (llvm::ExtractValueInst* extract = llvm::dyn_cast<llvm::ExtractValueInst>(inst)) {
+      stream << "let " << _names[inst] << " := ";
+      lower_value(stream, extract->getAggregateOperand());
+      lower_path(stream, extract->getIndices(), ".");
+    } else if (llvm::InsertValueInst* insert = llvm::dyn_cast<llvm::InsertValueInst>(inst)) {
+      stream << "let " << _names[inst] << " := { ";
+      lower_value(stream, insert->getAggregateOperand());
+      stream << " with ";
+      lower_path(stream, insert->getIndices(), "");
+      stream << " := ";
+      lower_value(stream, insert->getInsertedValueOperand());
+      stream << " }";
+    } else if (llvm::CastInst* cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
+      stream << "let " << _names[inst] << " := ";
+      lower_cast(stream, cast->getOpcode(), cast->getOperand(0), cast->getType());
+    } else if (llvm::AllocaInst* alloca = llvm::dyn_cast<llvm::AllocaInst>(inst)) {
+      llvm::TypeSize size = _data_layout.getTypeAllocSize(alloca->getAllocatedType());
+      if (size.isScalable()) {
+        throw std::runtime_error("Unsupported scalable alloca");
+      }
+      stream << "let (mem, " << _names[inst] << ") := Mem.malloc mem (";
+      stream << "(" << size.getFixedValue() << " : BitVec 64)";
+      if (alloca->isArrayAllocation()) {
+        stream << " * (BitVec.setWidth 64 ";
+        lower_value_as_bitvec(stream, alloca->getArraySize());
+        stream << ")";
+      }
+      stream << ")";
     } else if (llvm::LoadInst* load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
       llvm::Type* type = load->getType();
       if (type->isPointerTy()) {
@@ -368,30 +615,13 @@ private:
       stream << "let mem := (Mem.store mem ";
       lower_value(stream, store->getPointerOperand());
       stream << " ";
-      if (value->getType()->isIntegerTy(1)) {
-        stream << "(BitVec.ofBool ";
-        lower_value(stream, value);
-        stream << ")";
-      } else {
-        lower_value(stream, value);
-      }
+      lower_value_as_bitvec(stream, value);
       stream << ")";
     } else if (llvm::GetElementPtrInst* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(inst)) {
-      stream << "let " << _names[inst] << " := (";
-      lower_value(stream, gep->getPointerOperand());
-      stream << ".1, ";
-      lower_value(stream, gep->getPointerOperand());
-      stream << ".2";
-      for (llvm::gep_type_iterator it = llvm::gep_type_begin(gep); it != llvm::gep_type_end(gep); ++it) {
-        if (llvm::StructType* struct_type = it.getStructTypeOrNull()) {
-          unsigned field = llvm::cast<llvm::ConstantInt>(it.getOperand())->getZExtValue();
-          stream << " + (" << _data_layout.getStructLayout(struct_type)->getElementOffset(field).getFixedValue() << " : (BitVec 64))";
-        } else {
-          stream << " + (" << it.getSequentialElementStride(_data_layout).getFixedValue() << " : (BitVec 64)) * ";
-          lower_index(stream, it.getOperand());
-        }
-      }
-      stream << ")";
+      stream << "let " << _names[inst] << " := ";
+      lower_gep(stream, llvm::cast<llvm::GEPOperator>(gep));
+    } else if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
+      lower_intrinsic(stream, intrinsic);
     } else if (llvm::CallInst* call = llvm::dyn_cast<llvm::CallInst>(inst)) {
       llvm::Function* callee = call->getCalledFunction();
       if (callee && callee->isDeclaration() && callee->getName() == "malloc") {
@@ -410,23 +640,22 @@ private:
         throw std::runtime_error("Unsupported call target");
       }
       if (call->getType()->isVoidTy()) {
-        stream << "let mem ← (";
+        stream << "let mem ← ";
       } else {
-        stream << "let (mem, " << _names[inst] << ") ← (";
+        stream << "let (mem, " << _names[inst] << ") ← ";
       }
-      stream << callee->getName().str() << " mem";
+      stream << lean_name(*callee) << " mem";
       for (llvm::Value* arg : call->args()) {
         stream << " ";
         lower_value(stream, arg);
       }
-      stream << ")";
     } else if (llvm::ReturnInst* ret = llvm::dyn_cast<llvm::ReturnInst>(inst)) {
       if (llvm::Value* value = ret->getReturnValue()) {
-        stream << "pure (mem, ";
+        stream << "return (mem, ";
         lower_value(stream, value);
         stream << ")";
       } else {
-        stream << "pure mem";
+        stream << "return mem";
       }
     } else {
       std::ostringstream message;
@@ -458,14 +687,7 @@ public:
 
     compute_live_in(function);
 
-    bool is_recursive = false;
-    for (llvm::Instruction& inst : llvm::instructions(function)) {
-      if (llvm::CallInst* call = llvm::dyn_cast<llvm::CallInst>(&inst)) {
-        is_recursive = is_recursive || call->getCalledFunction() == &function;
-      }
-    }
-
-    _stream << "def " << function.getName().str() << " (mem : Mem)";
+    _stream << "def " << lean_name(function) << " (mem : Mem)";
     for (llvm::Argument& arg : function.args()) {
       _stream << " (" << _names[&arg] << " : ";
       lower_type(_stream, arg.getType());
@@ -475,9 +697,7 @@ public:
     lower_return_type(_stream, function.getReturnType());
     _stream << " :=\n";
     _stream << "  " << _names[&function.getEntryBlock()] << " mem\n";
-    if (is_recursive) {
-      _stream << "partial_fixpoint\n";
-    }
+    _stream << "partial_fixpoint\n";
     _stream << "where\n";
     for (llvm::BasicBlock& block : function) {
       _stream << "  " << _names[&block] << " (mem : Mem)";
@@ -497,9 +717,7 @@ public:
       for (llvm::Instruction& inst : block) {
         lower_inst(_stream, &inst);
       }
-      if (reaches(function, &block, &block)) {
-        _stream << "  partial_fixpoint\n";
-      }
+      _stream << "  partial_fixpoint\n";
     }
   }
 };
@@ -524,10 +742,15 @@ int main(int argc, char** argv) {
   }
 
   LeanLowering lowering(out, *module);
-  for (llvm::Function& function : *module) {
-    if (!function.isDeclaration()) {
+  auto definitions = llvm::make_filter_range(*module, [](const llvm::Function& function) {
+    return !function.isDeclaration();
+  });
+  if (!definitions.empty()) {
+    out << "mutual\n";
+    for (llvm::Function& function : definitions) {
       lowering.lower(function);
     }
+    out << "end\n";
   }
 
   return 0;
