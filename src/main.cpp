@@ -112,6 +112,21 @@ def LLVM.smax (x y : BitVec w) : BitVec w := if x.slt y then y else x
 
 )";
 
+class UnsupportedError: public std::exception {
+private:
+  std::string _message;
+public:
+  template <class T>
+  UnsupportedError(const char* kind, T& object): _message(std::string("Unsupported ") + kind + ": ") {
+    llvm::raw_string_ostream stream(_message);
+    object.print(stream);
+  }
+
+  const char* what() const noexcept override {
+    return _message.c_str();
+  }
+};
+
 class LeanLowering {
 private:
   std::ostream& _stream;
@@ -172,6 +187,10 @@ private:
     }
   }
 
+  static std::string lean_name(llvm::Function& function) {
+    return "«" + function.getName().str() + "»";
+  }
+
   void lower_type(std::ostream& stream, llvm::Type* type) {
     if (type->isIntegerTy(1)) {
       stream << "Bool";
@@ -182,7 +201,7 @@ private:
     } else if (type->isVoidTy()) {
       stream << "Unit";
     } else {
-      assert(false && "Unsupported type");
+      throw UnsupportedError("type", *type);
     }
   }
 
@@ -227,7 +246,7 @@ private:
     } else if (llvm::ConstantExpr* expr = llvm::dyn_cast<llvm::ConstantExpr>(value); expr && expr->isCast()) {
       lower_cast(stream, expr->getOpcode(), expr->getOperand(0), expr->getType());
     } else {
-      assert(false && "Unsupported value");
+      throw UnsupportedError("value", *value);
     }
   }
 
@@ -430,7 +449,7 @@ private:
         shift_binop(LShr, "BitVec.ushiftRight")
         shift_binop(AShr, "BitVec.sshiftRight")
         default:
-          assert(false && "Unsupported binary operator");
+          throw UnsupportedError("binary operator", *binop);
       }
 
       #undef simple_binop
@@ -466,7 +485,7 @@ private:
         simple_icmp(ICMP_SGT, "BitVec.slt", true, lower_value_as_bitvec)
         simple_icmp(ICMP_SGE, "BitVec.sle", true, lower_value_as_bitvec)
         default:
-          assert(false && "Unsupported icmp predicate");
+          throw UnsupportedError("icmp predicate", *icmp);
       }
 
       #undef simple_icmp
@@ -580,7 +599,7 @@ private:
       } else {
         stream << "let (mem, " << _names[inst] << ") ← ";
       }
-      stream << callee->getName().str() << " mem";
+      stream << lean_name(*callee) << " mem";
       for (llvm::Value* arg : call->args()) {
         stream << " ";
         lower_value(stream, arg);
@@ -623,7 +642,7 @@ public:
 
     compute_live_in(function);
 
-    _stream << "def " << function.getName().str() << " (mem : Mem)";
+    _stream << "def " << lean_name(function) << " (mem : Mem)";
     for (llvm::Argument& arg : function.args()) {
       _stream << " (" << _names[&arg] << " : ";
       lower_type(_stream, arg.getType());
