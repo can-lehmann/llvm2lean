@@ -209,12 +209,12 @@ private:
   }
 
   void lower_value_as_bitvec(std::ostream& stream, llvm::Value* value) {
-    if (!value->getType()->isIntegerTy(1)) {
-      lower_value(stream, value);
-    } else {
+    if (value->getType()->isIntegerTy(1)) {
       stream << "(BitVec.ofBool ";
       lower_value(stream, value);
       stream << ")";
+    } else {
+      lower_value(stream, value);
     }
   }
 
