@@ -172,9 +172,9 @@ private:
 
   void lower_return_type(std::ostream& stream, llvm::Type* type) {
     if (type->isVoidTy()) {
-      stream << "Option Mem";
+      stream << "LLVM.M Mem";
     } else {
-      stream << "Option (Mem × ";
+      stream << "LLVM.M (Mem × ";
       lower_type(stream, type);
       stream << ")";
     }
@@ -315,7 +315,7 @@ private:
         stream << "let " << _names[call] << " := Ptr.null";
         return;
       case llvm::Intrinsic::trap:
-        stream << "let _ ← (none : Option Unit)";
+        stream << "throw LLVM.Error.trap";
         return;
       case llvm::Intrinsic::memcpy:
         function = "Mem.memcpy";
@@ -496,7 +496,7 @@ private:
       }
       lower_block_call(stream, sw->getParent(), sw->getDefaultDest());
     } else if (llvm::isa<llvm::UnreachableInst>(inst)) {
-      stream << "none";
+      stream << "throw LLVM.Error.undefined";
     } else if (llvm::SelectInst* select = llvm::dyn_cast<llvm::SelectInst>(inst)) {
       stream << "let " << _names[inst] << " := (if ";
       lower_value(stream, select->getCondition());
@@ -585,6 +585,27 @@ private:
         stream << "let mem := (Mem.free mem ";
         lower_value(stream, call->getArgOperand(0));
         stream << ")\n";
+        return;
+      }
+      if (callee && callee->isDeclaration() && callee->getName().starts_with("__l2l_any_")) {
+        stream << "let (mem, " << _names[inst] << ") := ";
+        if (call->getType()->isIntegerTy(1)) {
+          stream << "(Mem.anyBool mem)\n";
+        } else {
+          stream << "(Mem.any mem " << call->getType()->getIntegerBitWidth() << ")\n";
+        }
+        return;
+      }
+      if (callee && callee->isDeclaration() && callee->getName() == "__l2l_assert") {
+        stream << "unless ";
+        lower_value(stream, call->getArgOperand(0));
+        stream << " do throw LLVM.Error.assertion\n";
+        return;
+      }
+      if (callee && callee->isDeclaration() && callee->getName() == "__l2l_assume") {
+        stream << "unless ";
+        lower_value(stream, call->getArgOperand(0));
+        stream << " do throw LLVM.Error.assumption\n";
         return;
       }
       if (!callee || callee->isDeclaration()) {

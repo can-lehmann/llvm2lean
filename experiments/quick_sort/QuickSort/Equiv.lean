@@ -74,7 +74,7 @@ theorem loop_correct (a : Ptr) (lo hi : BitVec 64) (hlo : Small lo) (hhi : Small
 theorem quick_sort_equiv_aux (a : Ptr) (n : Nat) :
     ∀ (mem : Mem) (lo hi : BitVec 64), (hi.toInt - lo.toInt).toNat = n → 0 ≤ lo.toInt →
       hi.toInt < 2 ^ 62 → (mem.regions a.1).isRight →
-      ∃ mem', quick_sort mem a lo hi = some mem' ∧ Frame a mem mem' ∧
+      ∃ mem', quick_sort mem a lo hi = pure mem' ∧ Frame a mem mem' ∧
         mem'.view a = Spec.quickSort (mem.view a) lo.toInt hi.toInt := by
   induction n using Nat.strongRecOn with
   | ind n ih =>
@@ -87,7 +87,7 @@ theorem quick_sort_equiv_aux (a : Ptr) (n : Nat) :
   have slo : Small lo := ⟨hlo, by omega⟩
   have shi : Small hi := ⟨by omega, hhi⟩
   have hle' : ¬ hi.sle lo = true := by rw [BitVec.sle_iff_toInt_le]; exact hle
-  simp only [hle', quick_sort.b2.eq_1]
+  simp only [hle', Bool.false_eq_true, ite_false, quick_sort.b2.eq_1]
   obtain ⟨mem₁, i, e₁, f₁, v₁, w₁⟩ := loop_correct a lo hi slo shi _ mem lo lo
     (mem.load (a.1, a.2 + 4 * hi) 32) rfl (Int.le_refl _) (Int.le_refl _) (by omega) hr
   rw [Mem.load_view _ a _ shi] at v₁ w₁
@@ -101,6 +101,6 @@ theorem quick_sort_equiv_aux (a : Ptr) (n : Nat) :
   obtain ⟨mem₄, e₄, f₄, v₄⟩ := ih _ (by rw [toInt_add_one i si]; omega) mem₃ (i + 1) hi rfl
     (by rw [toInt_add_one i si]; omega) hhi f₃.2.2
   rw [e₁, quick_sort.b9.eq_1]
-  simp only [e₃, e₄, quick_sort.b10.eq_1, Option.bind_eq_bind, Option.bind_some]
+  simp only [e₃, e₄, pure_bind, bind_pure, quick_sort.b10.eq_1]
   refine ⟨mem₄, rfl, f₁.trans (f₂.trans (f₃.trans f₄)), ?_⟩
   rw [v₄, v₃, hv₂, v₁, toInt_add_one i si, toInt_sub_one i si, w₁, Spec.quickSort_eq _ _ _ hlt]
