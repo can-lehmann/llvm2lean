@@ -182,3 +182,8 @@ def LLVM.smax (x y : BitVec w) : BitVec w := if x.slt y then y else x
 def LLVM.uaddWithOverflow (x y : BitVec w) : BitVec w × Bool × Unit := (x + y, BitVec.uaddOverflow x y, ())
 def LLVM.umulWithOverflow (x y : BitVec w) : BitVec w × Bool × Unit := (x * y, BitVec.umulOverflow x y, ())
 
+
+def Float.ofBitVec (bits : BitVec 64) : Float := Float.ofBits (UInt64.ofBitVec bits)
+def Float.toBitVec (x : Float) : BitVec 64 := x.toBits.toBitVec
+def Float32.ofBitVec (bits : BitVec 32) : Float32 := Float32.ofBits (UInt32.ofBitVec bits)
+def Float32.toBitVec (x : Float32) : BitVec 32 := x.toBits.toBitVec
