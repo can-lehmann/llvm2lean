@@ -202,19 +202,11 @@ private:
     return result;
   }
 
-  static llvm::StructType* as_struct(llvm::Type* type) {
-    llvm::StructType* struct_type = llvm::dyn_cast<llvm::StructType>(type);
-    if (!struct_type) {
-      throw UnsupportedError("aggregate type", *type);
-    }
-    return struct_type;
-  }
-
   std::string insert_string(const std::string& aggregate, llvm::Type* type, llvm::ArrayRef<unsigned> indices, const std::string& value) {
     if (indices.empty()) {
       return value;
     }
-    llvm::StructType* struct_type = as_struct(type);
+    llvm::StructType* struct_type = llvm::cast<llvm::StructType>(type);
     std::string result;
     for (unsigned it = 0; it < struct_type->getNumElements(); it++) {
       if (it > 0) {
@@ -598,7 +590,7 @@ private:
       std::string result = value_string(extract->getAggregateOperand());
       llvm::Type* type = extract->getAggregateOperand()->getType();
       for (unsigned index : extract->indices()) {
-        llvm::StructType* struct_type = as_struct(type);
+        llvm::StructType* struct_type = llvm::cast<llvm::StructType>(type);
         result = extract_string(result, struct_type, index);
         type = struct_type->getElementType(index);
       }
