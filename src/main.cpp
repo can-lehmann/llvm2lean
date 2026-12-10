@@ -172,6 +172,18 @@ private:
     }
   }
 
+  static std::string lean_name(llvm::Function& function) {
+    return "«" + function.getName().str() + "»";
+  }
+
+  template <class T>
+  static std::runtime_error unsupported(const char* kind, T& object) {
+    std::string message = std::string("Unsupported ") + kind + ": ";
+    llvm::raw_string_ostream stream(message);
+    object.print(stream);
+    return std::runtime_error(message);
+  }
+
   void lower_type(std::ostream& stream, llvm::Type* type) {
     if (type->isIntegerTy(1)) {
       stream << "Bool";
@@ -182,7 +194,7 @@ private:
     } else if (type->isVoidTy()) {
       stream << "Unit";
     } else {
-      assert(false && "Unsupported type");
+      throw unsupported("type", *type);
     }
   }
 
@@ -227,7 +239,7 @@ private:
     } else if (llvm::ConstantExpr* expr = llvm::dyn_cast<llvm::ConstantExpr>(value); expr && expr->isCast()) {
       lower_cast(stream, expr->getOpcode(), expr->getOperand(0), expr->getType());
     } else {
-      assert(false && "Unsupported value");
+      throw unsupported("value", *value);
     }
   }
 
@@ -430,7 +442,7 @@ private:
         shift_binop(LShr, "BitVec.ushiftRight")
         shift_binop(AShr, "BitVec.sshiftRight")
         default:
-          assert(false && "Unsupported binary operator");
+          throw unsupported("binary operator", *binop);
       }
 
       #undef simple_binop
@@ -466,7 +478,7 @@ private:
         simple_icmp(ICMP_SGT, "BitVec.slt", true, lower_value_as_bitvec)
         simple_icmp(ICMP_SGE, "BitVec.sle", true, lower_value_as_bitvec)
         default:
-          assert(false && "Unsupported icmp predicate");
+          throw unsupported("icmp predicate", *icmp);
       }
 
       #undef simple_icmp
@@ -580,7 +592,7 @@ private:
       } else {
         stream << "let (mem, " << _names[inst] << ") ← ";
       }
-      stream << callee->getName().str() << " mem";
+      stream << lean_name(*callee) << " mem";
       for (llvm::Value* arg : call->args()) {
         stream << " ";
         lower_value(stream, arg);
@@ -623,7 +635,7 @@ public:
 
     compute_live_in(function);
 
-    _stream << "def " << function.getName().str() << " (mem : Mem)";
+    _stream << "def " << lean_name(function) << " (mem : Mem)";
     for (llvm::Argument& arg : function.args()) {
       _stream << " (" << _names[&arg] << " : ";
       lower_type(_stream, arg.getType());
