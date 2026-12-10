@@ -109,6 +109,8 @@ def LLVM.umin (x y : BitVec w) : BitVec w := if x.ult y then x else y
 def LLVM.umax (x y : BitVec w) : BitVec w := if x.ult y then y else x
 def LLVM.smin (x y : BitVec w) : BitVec w := if x.slt y then x else y
 def LLVM.smax (x y : BitVec w) : BitVec w := if x.slt y then y else x
+def LLVM.uaddWithOverflow (x y : BitVec w) : BitVec w × Bool × Unit := (x + y, BitVec.uaddOverflow x y, ())
+def LLVM.umulWithOverflow (x y : BitVec w) : BitVec w × Bool × Unit := (x * y, BitVec.umulOverflow x y, ())
 
 )";
 
@@ -391,6 +393,8 @@ private:
       integer_intrinsic(umax, "LLVM.umax", 2)
       integer_intrinsic(smin, "LLVM.smin", 2)
       integer_intrinsic(smax, "LLVM.smax", 2)
+      integer_intrinsic(uadd_with_overflow, "LLVM.uaddWithOverflow", 2)
+      integer_intrinsic(umul_with_overflow, "LLVM.umulWithOverflow", 2)
 
       #undef integer_intrinsic
 
