@@ -191,6 +191,53 @@ private:
     return "«" + function.getName().str() + "»";
   }
 
+  static std::string extract_string(const std::string& aggregate, llvm::StructType* type, unsigned index) {
+    std::string result = aggregate;
+    for (unsigned it = 0; it < index; it++) {
+      result += ".2";
+    }
+    if (index + 1 < type->getNumElements()) {
+      result += ".1";
+    }
+    return result;
+  }
+
+  static llvm::StructType* as_struct(llvm::Type* type) {
+    llvm::StructType* struct_type = llvm::dyn_cast<llvm::StructType>(type);
+    if (!struct_type) {
+      throw UnsupportedError("aggregate type", *type);
+    }
+    return struct_type;
+  }
+
+  std::string insert_string(const std::string& aggregate, llvm::Type* type, llvm::ArrayRef<unsigned> indices, const std::string& value) {
+    if (indices.empty()) {
+      return value;
+    }
+    llvm::StructType* struct_type = as_struct(type);
+    std::string result;
+    for (unsigned it = 0; it < struct_type->getNumElements(); it++) {
+      if (it > 0) {
+        result += ", ";
+      }
+      std::string field = extract_string(aggregate, struct_type, it);
+      if (it == indices[0]) {
+        field = insert_string(field, struct_type->getElementType(it), indices.drop_front(), value);
+      }
+      result += field;
+    }
+    if (struct_type->getNumElements() > 1) {
+      result = "(" + result + ")";
+    }
+    return result;
+  }
+
+  std::string value_string(llvm::Value* value) {
+    std::ostringstream stream;
+    lower_value(stream, value);
+    return stream.str();
+  }
+
   void lower_type(std::ostream& stream, llvm::Type* type) {
     if (type->isIntegerTy(1)) {
       stream << "Bool";
@@ -200,6 +247,19 @@ private:
       stream << "Ptr";
     } else if (type->isVoidTy()) {
       stream << "Unit";
+    } else if (llvm::StructType* struct_type = llvm::dyn_cast<llvm::StructType>(type)) {
+      if (struct_type->getNumElements() == 0) {
+        stream << "Unit";
+        return;
+      }
+      stream << "(";
+      for (unsigned it = 0; it < struct_type->getNumElements(); it++) {
+        if (it > 0) {
+          stream << " × ";
+        }
+        lower_type(stream, struct_type->getElementType(it));
+      }
+      stream << ")";
     } else {
       throw UnsupportedError("type", *type);
     }
@@ -241,6 +301,19 @@ private:
       stream << ")";
     } else if (llvm::isa<llvm::ConstantPointerNull>(value)) {
       stream << "Ptr.null";
+    } else if (llvm::isa<llvm::UndefValue>(value) || llvm::isa<llvm::ConstantAggregateZero>(value)) {
+      stream << "(default : ";
+      lower_type(stream, value->getType());
+      stream << ")";
+    } else if (llvm::ConstantStruct* constant_struct = llvm::dyn_cast<llvm::ConstantStruct>(value)) {
+      stream << "(";
+      for (unsigned it = 0; it < constant_struct->getNumOperands(); it++) {
+        if (it > 0) {
+          stream << ", ";
+        }
+        lower_value(stream, constant_struct->getOperand(it));
+      }
+      stream << ")";
     } else if (llvm::GEPOperator* gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
       lower_gep(stream, gep);
     } else if (llvm::ConstantExpr* expr = llvm::dyn_cast<llvm::ConstantExpr>(value); expr && expr->isCast()) {
@@ -521,6 +594,19 @@ private:
       stream << " else ";
       lower_value(stream, select->getFalseValue());
       stream << ")";
+    } else if (llvm::ExtractValueInst* extract = llvm::dyn_cast<llvm::ExtractValueInst>(inst)) {
+      std::string result = value_string(extract->getAggregateOperand());
+      llvm::Type* type = extract->getAggregateOperand()->getType();
+      for (unsigned index : extract->indices()) {
+        llvm::StructType* struct_type = as_struct(type);
+        result = extract_string(result, struct_type, index);
+        type = struct_type->getElementType(index);
+      }
+      stream << "let " << _names[inst] << " := " << result;
+    } else if (llvm::InsertValueInst* insert = llvm::dyn_cast<llvm::InsertValueInst>(inst)) {
+      std::string aggregate = value_string(insert->getAggregateOperand());
+      std::string value = value_string(insert->getInsertedValueOperand());
+      stream << "let " << _names[inst] << " := " << insert_string(aggregate, insert->getType(), insert->getIndices(), value);
     } else if (llvm::CastInst* cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
       stream << "let " << _names[inst] << " := ";
       lower_cast(stream, cast->getOpcode(), cast->getOperand(0), cast->getType());
