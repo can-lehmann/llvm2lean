@@ -191,23 +191,26 @@ private:
     return "«" + function.getName().str() + "»";
   }
 
-  static std::string projection(llvm::StructType* type, unsigned index) {
-    std::string result;
-    for (unsigned it = 0; it < index; it++) {
-      result += ".2";
+  void lower_projection(std::ostream& stream, llvm::Type* type, llvm::ArrayRef<unsigned> indices) {
+    for (unsigned index : indices) {
+      llvm::StructType* struct_type = llvm::cast<llvm::StructType>(type);
+      for (unsigned it = 0; it < index; it++) {
+        stream << ".2";
+      }
+      if (index + 1 < struct_type->getNumElements()) {
+        stream << ".1";
+      }
+      type = struct_type->getElementType(index);
     }
-    if (index + 1 < type->getNumElements()) {
-      result += ".1";
-    }
-    return result;
   }
 
-  void lower_insert(std::ostream& stream, llvm::InsertValueInst* insert, llvm::Type* type, llvm::ArrayRef<unsigned> indices, const std::string& path) {
-    if (indices.empty()) {
+  void lower_insert(std::ostream& stream, llvm::InsertValueInst* insert, unsigned depth) {
+    if (depth == insert->getNumIndices()) {
       lower_value(stream, insert->getInsertedValueOperand());
       return;
     }
-    llvm::StructType* struct_type = llvm::cast<llvm::StructType>(type);
+    llvm::ArrayRef<unsigned> prefix = insert->getIndices().take_front(depth);
+    llvm::StructType* struct_type = llvm::cast<llvm::StructType>(llvm::ExtractValueInst::getIndexedType(insert->getType(), prefix));
     if (struct_type->getNumElements() > 1) {
       stream << "(";
     }
@@ -215,12 +218,13 @@ private:
       if (it > 0) {
         stream << ", ";
       }
-      std::string field = path + projection(struct_type, it);
-      if (it == indices[0]) {
-        lower_insert(stream, insert, struct_type->getElementType(it), indices.drop_front(), field);
+      if (it == insert->getIndices()[depth]) {
+        lower_insert(stream, insert, depth + 1);
       } else {
+        llvm::SmallVector<unsigned> path(prefix);
+        path.push_back(it);
         lower_value(stream, insert->getAggregateOperand());
-        stream << field;
+        lower_projection(stream, insert->getType(), path);
       }
     }
     if (struct_type->getNumElements() > 1) {
@@ -587,15 +591,10 @@ private:
     } else if (llvm::ExtractValueInst* extract = llvm::dyn_cast<llvm::ExtractValueInst>(inst)) {
       stream << "let " << _names[inst] << " := ";
       lower_value(stream, extract->getAggregateOperand());
-      llvm::Type* type = extract->getAggregateOperand()->getType();
-      for (unsigned index : extract->indices()) {
-        llvm::StructType* struct_type = llvm::cast<llvm::StructType>(type);
-        stream << projection(struct_type, index);
-        type = struct_type->getElementType(index);
-      }
+      lower_projection(stream, extract->getAggregateOperand()->getType(), extract->getIndices());
     } else if (llvm::InsertValueInst* insert = llvm::dyn_cast<llvm::InsertValueInst>(inst)) {
       stream << "let " << _names[inst] << " := ";
-      lower_insert(stream, insert, insert->getType(), insert->getIndices(), "");
+      lower_insert(stream, insert, 0);
     } else if (llvm::CastInst* cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
       stream << "let " << _names[inst] << " := ";
       lower_cast(stream, cast->getOpcode(), cast->getOperand(0), cast->getType());
