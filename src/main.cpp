@@ -231,6 +231,10 @@ private:
       stream << "(BitVec.ofBool ";
       lower_value(stream, value);
       stream << ")";
+    } else if (value->getType()->isPointerTy()) {
+      stream << "(Ptr.addr ";
+      lower_value(stream, value);
+      stream << ")";
     } else {
       lower_value(stream, value);
     }
@@ -245,6 +249,8 @@ private:
     switch (opcode) {
       case llvm::Instruction::Trunc:
       case llvm::Instruction::ZExt:
+      case llvm::Instruction::PtrToInt:
+      case llvm::Instruction::PtrToAddr:
         resize = "BitVec.setWidth";
         break;
       case llvm::Instruction::SExt:
@@ -253,12 +259,12 @@ private:
       default:
         throw std::runtime_error(std::string("Unsupported cast: ") + llvm::Instruction::getOpcodeName(opcode));
     }
-    if (!type->isIntegerTy() || !operand->getType()->isIntegerTy()) {
+    if (!type->isIntegerTy() || operand->getType()->isVectorTy()) {
       throw std::runtime_error("Unsupported cast type");
     }
-    if (opcode == llvm::Instruction::Trunc && type->isIntegerTy(1)) {
+    if (type->isIntegerTy(1)) {
       stream << "(BitVec.getLsbD ";
-      lower_value(stream, operand);
+      lower_value_as_bitvec(stream, operand);
       stream << " 0)";
     } else {
       stream << "(" << resize << " " << type->getIntegerBitWidth() << " ";
@@ -452,8 +458,8 @@ private:
           break;
 
       switch (icmp->getPredicate()) {
-        simple_icmp(ICMP_EQ, "BEq.beq", false, lower_value)
-        simple_icmp(ICMP_NE, "bne", false, lower_value)
+        simple_icmp(ICMP_EQ, "BEq.beq", false, lower_value_as_bitvec)
+        simple_icmp(ICMP_NE, "bne", false, lower_value_as_bitvec)
         simple_icmp(ICMP_ULT, "BitVec.ult", false, lower_value_as_bitvec)
         simple_icmp(ICMP_ULE, "BitVec.ule", false, lower_value_as_bitvec)
         simple_icmp(ICMP_UGT, "BitVec.ult", true, lower_value_as_bitvec)

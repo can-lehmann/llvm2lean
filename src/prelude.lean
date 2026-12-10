@@ -2,6 +2,11 @@ abbrev Ptr := Nat × BitVec 64
 
 def Ptr.null : Ptr := (0, 0)
 
+opaque Ptr.addrs : Nat → BitVec 64
+
+def Ptr.addr (ptr : Ptr) : BitVec 64 :=
+  if ptr.1 = 0 then ptr.2 else Ptr.addrs ptr.1 + ptr.2
+
 structure Mem where
   regions : Nat → Unit ⊕ (BitVec 64 → BitVec 8 ⊕ Ptr)
   next : Nat
