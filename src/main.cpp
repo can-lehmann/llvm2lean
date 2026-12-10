@@ -112,6 +112,21 @@ def LLVM.smax (x y : BitVec w) : BitVec w := if x.slt y then y else x
 
 )";
 
+class UnsupportedError: public std::exception {
+private:
+  std::string _message;
+public:
+  template <class T>
+  UnsupportedError(const char* kind, T& object): _message(std::string("Unsupported ") + kind + ": ") {
+    llvm::raw_string_ostream stream(_message);
+    object.print(stream);
+  }
+
+  const char* what() const noexcept override {
+    return _message.c_str();
+  }
+};
+
 class LeanLowering {
 private:
   std::ostream& _stream;
@@ -176,14 +191,6 @@ private:
     return "«" + function.getName().str() + "»";
   }
 
-  template <class T>
-  static std::runtime_error unsupported(const char* kind, T& object) {
-    std::string message = std::string("Unsupported ") + kind + ": ";
-    llvm::raw_string_ostream stream(message);
-    object.print(stream);
-    return std::runtime_error(message);
-  }
-
   void lower_type(std::ostream& stream, llvm::Type* type) {
     if (type->isIntegerTy(1)) {
       stream << "Bool";
@@ -194,7 +201,7 @@ private:
     } else if (type->isVoidTy()) {
       stream << "Unit";
     } else {
-      throw unsupported("type", *type);
+      throw UnsupportedError("type", *type);
     }
   }
 
@@ -239,7 +246,7 @@ private:
     } else if (llvm::ConstantExpr* expr = llvm::dyn_cast<llvm::ConstantExpr>(value); expr && expr->isCast()) {
       lower_cast(stream, expr->getOpcode(), expr->getOperand(0), expr->getType());
     } else {
-      throw unsupported("value", *value);
+      throw UnsupportedError("value", *value);
     }
   }
 
@@ -442,7 +449,7 @@ private:
         shift_binop(LShr, "BitVec.ushiftRight")
         shift_binop(AShr, "BitVec.sshiftRight")
         default:
-          throw unsupported("binary operator", *binop);
+          throw UnsupportedError("binary operator", *binop);
       }
 
       #undef simple_binop
@@ -478,7 +485,7 @@ private:
         simple_icmp(ICMP_SGT, "BitVec.slt", true, lower_value_as_bitvec)
         simple_icmp(ICMP_SGE, "BitVec.sle", true, lower_value_as_bitvec)
         default:
-          throw unsupported("icmp predicate", *icmp);
+          throw UnsupportedError("icmp predicate", *icmp);
       }
 
       #undef simple_icmp
