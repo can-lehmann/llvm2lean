@@ -256,10 +256,10 @@ private:
       case llvm::Intrinsic::invariant_end:
         return;
       case llvm::Intrinsic::invariant_start:
-        stream << "    let " << _names[call] << " := Ptr.null\n";
+        stream << "let " << _names[call] << " := Ptr.null";
         return;
       case llvm::Intrinsic::trap:
-        stream << "    let _ ← (none : Option Unit)\n";
+        stream << "let _ ← (none : Option Unit)";
         return;
       case llvm::Intrinsic::memcpy:
       case llvm::Intrinsic::memmove:
@@ -293,9 +293,9 @@ private:
       throw std::runtime_error("Unsupported vector intrinsic");
     }
     if (result->isVoidTy()) {
-      stream << "    let mem := (" << function << " mem";
+      stream << "let mem := (" << function << " mem";
     } else {
-      stream << "    let " << _names[call] << " := (" << function;
+      stream << "let " << _names[call] << " := (" << function;
     }
     for (unsigned index = 0; index < operand_count; ++index) {
       stream << " ";
@@ -305,18 +305,12 @@ private:
     if (result->isIntegerTy(1)) {
       stream << ".getLsbD 0";
     }
-    stream << "\n";
   }
 
   void lower_inst(std::ostream& stream, llvm::Instruction* inst) {
     if (llvm::isa<llvm::PHINode>(inst)) {
       return;
     }
-    if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
-      lower_intrinsic(stream, intrinsic);
-      return;
-    }
-
     stream << "    ";
     if (llvm::BinaryOperator* binop = llvm::dyn_cast<llvm::BinaryOperator>(inst)) {
       stream << "let " << _names[inst] << " := ";
@@ -525,6 +519,8 @@ private:
         }
       }
       stream << ")";
+    } else if (auto* intrinsic = llvm::dyn_cast<llvm::IntrinsicInst>(inst)) {
+      lower_intrinsic(stream, intrinsic);
     } else if (llvm::CallInst* call = llvm::dyn_cast<llvm::CallInst>(inst)) {
       llvm::Function* callee = call->getCalledFunction();
       if (callee && callee->isDeclaration() && callee->getName() == "malloc") {
