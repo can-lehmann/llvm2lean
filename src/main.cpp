@@ -191,6 +191,17 @@ private:
     return "«" + function.getName().str() + "»";
   }
 
+  void lower_path(std::ostream& stream, llvm::ArrayRef<unsigned> indices, const char* separator) {
+    for (unsigned index : indices) {
+      for (unsigned it = 0; it < index; it++) {
+        stream << separator << "2";
+        separator = ".";
+      }
+      stream << separator << "1";
+      separator = ".";
+    }
+  }
+
   void lower_type(std::ostream& stream, llvm::Type* type) {
     if (type->isIntegerTy(1)) {
       stream << "Bool";
@@ -200,6 +211,13 @@ private:
       stream << "Ptr";
     } else if (type->isVoidTy()) {
       stream << "Unit";
+    } else if (llvm::StructType* struct_type = llvm::dyn_cast<llvm::StructType>(type)) {
+      stream << "(";
+      for (llvm::Type* element : struct_type->elements()) {
+        lower_type(stream, element);
+        stream << " × ";
+      }
+      stream << "Unit)";
     } else {
       throw UnsupportedError("type", *type);
     }
@@ -241,6 +259,17 @@ private:
       stream << ")";
     } else if (llvm::isa<llvm::ConstantPointerNull>(value)) {
       stream << "Ptr.null";
+    } else if (llvm::isa<llvm::UndefValue>(value) || llvm::isa<llvm::ConstantAggregateZero>(value)) {
+      stream << "(default : ";
+      lower_type(stream, value->getType());
+      stream << ")";
+    } else if (llvm::ConstantStruct* constant_struct = llvm::dyn_cast<llvm::ConstantStruct>(value)) {
+      stream << "(";
+      for (llvm::Value* element : constant_struct->operands()) {
+        lower_value(stream, element);
+        stream << ", ";
+      }
+      stream << "())";
     } else if (llvm::GEPOperator* gep = llvm::dyn_cast<llvm::GEPOperator>(value)) {
       lower_gep(stream, gep);
     } else if (llvm::ConstantExpr* expr = llvm::dyn_cast<llvm::ConstantExpr>(value); expr && expr->isCast()) {
@@ -521,6 +550,18 @@ private:
       stream << " else ";
       lower_value(stream, select->getFalseValue());
       stream << ")";
+    } else if (llvm::ExtractValueInst* extract = llvm::dyn_cast<llvm::ExtractValueInst>(inst)) {
+      stream << "let " << _names[inst] << " := ";
+      lower_value(stream, extract->getAggregateOperand());
+      lower_path(stream, extract->getIndices(), ".");
+    } else if (llvm::InsertValueInst* insert = llvm::dyn_cast<llvm::InsertValueInst>(inst)) {
+      stream << "let " << _names[inst] << " := { ";
+      lower_value(stream, insert->getAggregateOperand());
+      stream << " with ";
+      lower_path(stream, insert->getIndices(), "");
+      stream << " := ";
+      lower_value(stream, insert->getInsertedValueOperand());
+      stream << " }";
     } else if (llvm::CastInst* cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
       stream << "let " << _names[inst] << " := ";
       lower_cast(stream, cast->getOpcode(), cast->getOperand(0), cast->getType());
