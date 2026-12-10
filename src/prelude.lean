@@ -1,3 +1,9 @@
+inductive LLVM.Error where
+  | undefined
+  | trap
+
+abbrev LLVM.M := ExceptT LLVM.Error Option
+
 abbrev Ptr := Nat × BitVec 64
 
 def Ptr.null : Ptr := (0, 0)
