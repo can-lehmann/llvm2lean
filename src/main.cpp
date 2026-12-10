@@ -149,9 +149,20 @@ private:
     }
   }
 
+  static const char* float_type(llvm::Type* type) {
+    if (type->isFloatTy()) {
+      return "Float32";
+    } else if (type->isDoubleTy()) {
+      return "Float";
+    }
+    throw UnsupportedError("floating point type", *type);
+  }
+
   void lower_type(std::ostream& stream, llvm::Type* type) {
     if (type->isIntegerTy(1)) {
       stream << "Bool";
+    } else if (type->isFloatingPointTy()) {
+      stream << float_type(type);
     } else if (llvm::IntegerType* integer_type = llvm::dyn_cast<llvm::IntegerType>(type)) {
       stream << "(BitVec " << integer_type->getBitWidth() << ")";
     } else if (type->isPointerTy()) {
@@ -204,6 +215,10 @@ private:
       stream << " : ";
       lower_type(stream, constant_int->getType());
       stream << ")";
+    } else if (llvm::ConstantFP* constant_fp = llvm::dyn_cast<llvm::ConstantFP>(value)) {
+      llvm::SmallVector<char, 32> str;
+      constant_fp->getValueAPF().bitcastToAPInt().toStringUnsigned(str, 10);
+      stream << "(" << float_type(constant_fp->getType()) << ".ofBitVec " << std::string(str.data(), str.size()) << ")";
     } else if (llvm::isa<llvm::ConstantPointerNull>(value)) {
       stream << "Ptr.null";
     } else if (llvm::isa<llvm::UndefValue>(value) || llvm::isa<llvm::ConstantAggregateZero>(value)) {
@@ -235,6 +250,10 @@ private:
       stream << "(Ptr.addr ";
       lower_value(stream, value);
       stream << ")";
+    } else if (value->getType()->isFloatingPointTy()) {
+      stream << "(" << float_type(value->getType()) << ".toBitVec ";
+      lower_value(stream, value);
+      stream << ")";
     } else {
       lower_value(stream, value);
     }
@@ -243,6 +262,10 @@ private:
   void lower_cast(std::ostream& stream, unsigned opcode, llvm::Value* operand, llvm::Type* type) {
     if (opcode == llvm::Instruction::BitCast && operand->getType() == type) {
       lower_value(stream, operand);
+      return;
+    }
+    if (type->isFloatingPointTy() || operand->getType()->isFloatingPointTy()) {
+      lower_float_cast(stream, opcode, operand, type);
       return;
     }
     const char* resize;
@@ -270,6 +293,54 @@ private:
       stream << "(" << resize << " " << type->getIntegerBitWidth() << " ";
       lower_value_as_bitvec(stream, operand);
       stream << ")";
+    }
+  }
+
+  void lower_float_cast(std::ostream& stream, unsigned opcode, llvm::Value* operand, llvm::Type* type) {
+    if (type->isIntegerTy(1) || type->isVectorTy() || operand->getType()->isVectorTy()) {
+      throw std::runtime_error("Unsupported cast type");
+    }
+    if (type->getScalarSizeInBits() > 64 || operand->getType()->getScalarSizeInBits() > 64) {
+      throw std::runtime_error("Unsupported cast width");
+    }
+    switch (opcode) {
+      case llvm::Instruction::FPExt:
+      case llvm::Instruction::FPTrunc:
+        stream << "(" << float_type(operand->getType()) << ".to" << float_type(type) << " ";
+        lower_value(stream, operand);
+        stream << ")";
+        break;
+      case llvm::Instruction::SIToFP:
+        stream << "(" << float_type(type) << ".ofInt (BitVec.toInt ";
+        lower_value_as_bitvec(stream, operand);
+        stream << "))";
+        break;
+      case llvm::Instruction::UIToFP:
+        stream << "(" << float_type(type) << ".ofNat (BitVec.toNat ";
+        lower_value_as_bitvec(stream, operand);
+        stream << "))";
+        break;
+      case llvm::Instruction::FPToSI:
+        stream << "(BitVec.ofInt " << type->getIntegerBitWidth() << " (Int64.toInt (" << float_type(operand->getType()) << ".toInt64 ";
+        lower_value(stream, operand);
+        stream << ")))";
+        break;
+      case llvm::Instruction::FPToUI:
+        stream << "(BitVec.ofNat " << type->getIntegerBitWidth() << " (UInt64.toNat (" << float_type(operand->getType()) << ".toUInt64 ";
+        lower_value(stream, operand);
+        stream << ")))";
+        break;
+      case llvm::Instruction::BitCast:
+        if (type->isFloatingPointTy()) {
+          stream << "(" << float_type(type) << ".ofBitVec ";
+          lower_value_as_bitvec(stream, operand);
+          stream << ")";
+        } else {
+          lower_value_as_bitvec(stream, operand);
+        }
+        break;
+      default:
+        throw std::runtime_error(std::string("Unsupported cast: ") + llvm::Instruction::getOpcodeName(opcode));
     }
   }
 
@@ -317,6 +388,32 @@ private:
       case llvm::Intrinsic::trap:
         stream << "throw LLVM.Error.trap";
         return;
+      case llvm::Intrinsic::fmuladd:
+        stream << "let " << _names[call] << " := (";
+        lower_value(stream, call->getArgOperand(0));
+        stream << " * ";
+        lower_value(stream, call->getArgOperand(1));
+        stream << " + ";
+        lower_value(stream, call->getArgOperand(2));
+        stream << ")";
+        return;
+
+      #define float_intrinsic(ID, name, count) \
+        case llvm::Intrinsic::ID: \
+          stream << "let " << _names[call] << " := (" << float_type(call->getType()) << "." name; \
+          for (unsigned index = 0; index < count; ++index) { \
+            stream << " "; \
+            lower_value(stream, call->getArgOperand(index)); \
+          } \
+          stream << ")"; \
+          return;
+
+      float_intrinsic(fma, "fma", 3)
+      float_intrinsic(fabs, "abs", 1)
+      float_intrinsic(sqrt, "sqrt", 1)
+
+      #undef float_intrinsic
+
       case llvm::Intrinsic::memcpy:
         function = "Mem.memcpy";
         operand_count = 3;
@@ -425,6 +522,10 @@ private:
         simple_binop(And, "&&&", "&&")
         simple_binop(Or, "|||", "||")
         simple_binop(Xor, "^^^", "^^")
+        simple_binop(FAdd, "+", "+")
+        simple_binop(FSub, "-", "-")
+        simple_binop(FMul, "*", "*")
+        simple_binop(FDiv, "/", "/")
         function_binop(UDiv, "BitVec.udiv")
         function_binop(SDiv, "BitVec.sdiv")
         function_binop(URem, "BitVec.umod")
@@ -473,6 +574,54 @@ private:
       }
 
       #undef simple_icmp
+    } else if (llvm::FCmpInst* fcmp = llvm::dyn_cast<llvm::FCmpInst>(inst)) {
+      stream << "let " << _names[inst] << " := ";
+
+      llvm::Value* lhs = fcmp->getOperand(0);
+      llvm::Value* rhs = fcmp->getOperand(1);
+      llvm::CmpInst::Predicate predicate = fcmp->getPredicate();
+      bool negate = predicate >= llvm::CmpInst::FCMP_UNO;
+      if (negate) {
+        predicate = llvm::CmpInst::getInversePredicate(predicate);
+        stream << "(!";
+      }
+
+      #define simple_fcmp(Pred, prefix, reverse_operands, infix, suffix) \
+        case llvm::CmpInst::Pred: \
+          if (reverse_operands) { \
+            std::swap(lhs, rhs); \
+          } \
+          stream << prefix; \
+          lower_value(stream, lhs); \
+          stream << infix; \
+          lower_value(stream, rhs); \
+          stream << suffix; \
+          break;
+
+      switch (predicate) {
+        case llvm::CmpInst::FCMP_FALSE:
+          stream << "false";
+          break;
+        simple_fcmp(FCMP_OEQ, "(", false, " == ", ")")
+        simple_fcmp(FCMP_OGT, "(decide (", true, " < ", "))")
+        simple_fcmp(FCMP_OGE, "(decide (", true, " ≤ ", "))")
+        simple_fcmp(FCMP_OLT, "(decide (", false, " < ", "))")
+        simple_fcmp(FCMP_OLE, "(decide (", false, " ≤ ", "))")
+        simple_fcmp(FCMP_ONE, "(let x := ", false, "; let y := ", "; decide (x < y) || decide (y < x))")
+        simple_fcmp(FCMP_ORD, "(!(", false, ").isNaN && !(", ").isNaN)")
+        default:
+          throw UnsupportedError("fcmp predicate", *fcmp);
+      }
+
+      #undef simple_fcmp
+
+      if (negate) {
+        stream << ")";
+      }
+    } else if (llvm::UnaryOperator* unop = llvm::dyn_cast<llvm::UnaryOperator>(inst); unop && unop->getOpcode() == llvm::Instruction::FNeg) {
+      stream << "let " << _names[inst] << " := (-";
+      lower_value(stream, unop->getOperand(0));
+      stream << ")";
     } else if (llvm::BranchInst* br = llvm::dyn_cast<llvm::BranchInst>(inst)) {
       if (br->isConditional()) {
         stream << "if ";
@@ -541,6 +690,12 @@ private:
         stream << ")\n";
         return;
       }
+      if (type->isFloatingPointTy()) {
+        stream << "let " << _names[inst] << " := (" << float_type(type) << ".ofBitVec (Mem.load mem ";
+        lower_value(stream, load->getPointerOperand());
+        stream << " " << type->getPrimitiveSizeInBits().getFixedValue() << "))\n";
+        return;
+      }
       if (!type->isIntegerTy()) {
         throw std::runtime_error("Unsupported load type");
       }
@@ -560,7 +715,7 @@ private:
         stream << ")\n";
         return;
       }
-      if (!value->getType()->isIntegerTy()) {
+      if (!value->getType()->isIntegerTy() && !value->getType()->isFloatingPointTy()) {
         throw std::runtime_error("Unsupported store type");
       }
       stream << "let mem := (Mem.store mem ";
