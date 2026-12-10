@@ -188,7 +188,12 @@ private:
     }
   }
 
-  void lower_value(std::ostream& stream, llvm::Value* value) {
+  void lower_value(std::ostream& stream, llvm::Value* value, bool bool_as_bitvec = false) {
+    bool wrap_bool = bool_as_bitvec && value->getType()->isIntegerTy(1);
+    if (wrap_bool) {
+      stream << "(BitVec.ofBool ";
+    }
+
     if (_names.find(value) != _names.end()) {
       stream << _names[value];
     } else if (value->getType()->isIntegerTy(1) && llvm::isa<llvm::ConstantInt>(value)) {
@@ -206,43 +211,9 @@ private:
     } else {
       assert(false && "Unsupported value");
     }
-  }
-
-  void lower_bool_as_bitvec(std::ostream& stream, llvm::Value* value) {
-    if (value->getType()->isIntegerTy(1)) {
-      stream << "(BitVec.ofBool ";
-      lower_value(stream, value);
+    if (wrap_bool) {
       stream << ")";
-    } else {
-      lower_value(stream, value);
     }
-  }
-
-  void lower_integer_cast(std::ostream& stream, unsigned opcode, llvm::Value* operand, llvm::Type* type) {
-    switch (opcode) {
-      case llvm::Instruction::Trunc:
-        if (type->isIntegerTy(1)) {
-          stream << "(BitVec.getLsbD ";
-          lower_value(stream, operand);
-          stream << " 0)";
-          return;
-        }
-        [[fallthrough]];
-      case llvm::Instruction::ZExt:
-        stream << "(BitVec.setWidth ";
-        break;
-      case llvm::Instruction::SExt:
-        stream << "(BitVec.signExtend ";
-        break;
-      default:
-        throw std::runtime_error(std::string("Unsupported cast: ") + llvm::Instruction::getOpcodeName(opcode));
-    }
-    if (!type->isIntegerTy() || !operand->getType()->isIntegerTy()) {
-      throw std::runtime_error("Unsupported cast type");
-    }
-    stream << type->getIntegerBitWidth() << " ";
-    lower_bool_as_bitvec(stream, operand);
-    stream << ")";
   }
 
   void lower_block_call(std::ostream& stream, llvm::BasicBlock* from, llvm::BasicBlock* to) {
@@ -295,9 +266,9 @@ private:
             stream << "("; \
           } \
           stream << "(" function " "; \
-          lower_bool_as_bitvec(stream, binop->getOperand(0)); \
+          lower_value(stream, binop->getOperand(0), true); \
           stream << " (BitVec.toNat "; \
-          lower_bool_as_bitvec(stream, binop->getOperand(1)); \
+          lower_value(stream, binop->getOperand(1), true); \
           stream << "))"; \
           if (is_bool) { \
             stream << ".getLsbD 0)"; \
@@ -330,13 +301,7 @@ private:
 
       llvm::Value* lhs = icmp->getOperand(0);
       llvm::Value* rhs = icmp->getOperand(1);
-      auto lower_operand = [&](llvm::Value* operand) {
-        if (icmp->isRelational()) {
-          lower_bool_as_bitvec(stream, operand);
-        } else {
-          lower_value(stream, operand);
-        }
-      };
+      bool is_relational = icmp->isRelational();
 
       #define simple_icmp(Pred, op, reverse_operands) \
         case llvm::CmpInst::Pred: \
@@ -344,9 +309,9 @@ private:
             std::swap(lhs, rhs); \
           } \
           stream << "(" op " "; \
-          lower_operand(lhs); \
+          lower_value(stream, lhs, is_relational); \
           stream << " "; \
-          lower_operand(rhs); \
+          lower_value(stream, rhs, is_relational); \
           stream << ")"; \
           break;
 
@@ -399,8 +364,33 @@ private:
       lower_value(stream, select->getFalseValue());
       stream << ")";
     } else if (llvm::CastInst* cast = llvm::dyn_cast<llvm::CastInst>(inst)) {
+      llvm::Value* operand = cast->getOperand(0);
+      llvm::Type* type = cast->getType();
+      const char* resize;
+      switch (cast->getOpcode()) {
+        case llvm::Instruction::Trunc:
+        case llvm::Instruction::ZExt:
+          resize = "BitVec.setWidth";
+          break;
+        case llvm::Instruction::SExt:
+          resize = "BitVec.signExtend";
+          break;
+        default:
+          throw std::runtime_error(std::string("Unsupported cast: ") + cast->getOpcodeName());
+      }
+      if (!type->isIntegerTy() || !operand->getType()->isIntegerTy()) {
+        throw std::runtime_error("Unsupported cast type");
+      }
       stream << "let " << _names[inst] << " := ";
-      lower_integer_cast(stream, cast->getOpcode(), cast->getOperand(0), cast->getType());
+      if (cast->getOpcode() == llvm::Instruction::Trunc && type->isIntegerTy(1)) {
+        stream << "(BitVec.getLsbD ";
+        lower_value(stream, operand);
+        stream << " 0)";
+      } else {
+        stream << "(" << resize << " " << type->getIntegerBitWidth() << " ";
+        lower_value(stream, operand, true);
+        stream << ")";
+      }
     } else if (llvm::LoadInst* load = llvm::dyn_cast<llvm::LoadInst>(inst)) {
       llvm::Type* type = load->getType();
       if (type->isPointerTy()) {
@@ -434,7 +424,7 @@ private:
       stream << "let mem := (Mem.store mem ";
       lower_value(stream, store->getPointerOperand());
       stream << " ";
-      lower_bool_as_bitvec(stream, value);
+      lower_value(stream, value, true);
       stream << ")";
     } else if (llvm::GetElementPtrInst* gep = llvm::dyn_cast<llvm::GetElementPtrInst>(inst)) {
       stream << "let " << _names[inst] << " := (";
